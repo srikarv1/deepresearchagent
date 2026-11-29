@@ -155,7 +155,7 @@ def run_deep_research_bench(
             run_dir=run_dir,
         )
         # The scores must come from this run's reports only.
-        staged = {str(json.loads(line).get("id")) for line in dest.read_text(encoding="utf-8").splitlines() if line.strip()}
+        staged = {str(json.loads(line).get("id")) for line in dest.read_text(encoding="utf-8").split("\n") if line.strip()}
         scored = set((result["race"].get("per_query") or {}).keys())
         if result["race"].get("scores") and scored and scored != staged:
             result["race"]["error"] = f"RACE scored ids {sorted(scored)}, staged {sorted(staged)}"
@@ -250,7 +250,7 @@ def read_race_raw_results(path: Path) -> dict[str, dict[str, float]]:
     if not path.exists():
         return {}
     rows: dict[str, dict[str, float]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -341,7 +341,9 @@ def _fact(
     def ids(path: Path) -> set[str]:
         if not path.exists():
             return set()
-        return {str(json.loads(line).get("id")) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+        # split("\n"), not splitlines(): DRB writes JSONL with ensure_ascii=False, so scraped
+        # pages keep raw U+2028 / U+0085 etc., which splitlines() treats as line breaks.
+        return {str(json.loads(line).get("id")) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()}
     staged, validated = ids(raw_path), ids(out_dir / "validated.jsonl")
     if out["scores"] and validated != staged:
         out["error"] = f"FACT validated ids {sorted(validated)}, staged {sorted(staged)}"
