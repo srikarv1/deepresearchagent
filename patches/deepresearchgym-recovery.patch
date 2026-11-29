@@ -1,0 +1,206 @@
+--- a/eval_quality_async.py
++++ b/eval_quality_async.py
+@@ -13,6 +13,26 @@
+ load_dotenv("keys.env")
+ client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+ 
++# _retry_parse injected
++import random as _retry_random
++
++async def _retry_parse(**kwargs):
++    for attempt in range(5):
++        try:
++            return await client.beta.chat.completions.parse(**kwargs)
++        except Exception as exc:
++            message = str(exc).lower()
++            status = getattr(exc, "status_code", None)
++            if status != 429 and "rate_limit" not in message and "429" not in message:
++                raise
++            if attempt == 4:
++                raise
++            wait = min(30, 2 ** (attempt + 1)) + _retry_random.random()
++            print(f"Rate limited; retrying in {wait:.1f}s")
++            await asyncio.sleep(wait)
++
++
++
+ EVAL_CRITERIA = [
+     {
+         "name": "Clarity",
+@@ -83,11 +103,11 @@
+             {"role": "system", "content": "You are a helpful assistant."},
+             {"role": "user", "content": prompt}
+         ]
+-        response = await client.beta.chat.completions.parse(
++        response = await _retry_parse(
+                     model=model,
+                     messages=chat_pattern,
+                     response_format=CriterionEvaluation,
+-                    temperature=0
++                    **({"temperature": 0} if not model.startswith("gpt-5") else {})
+         )
+         result = json.loads(response.choices[0].message.content)
+         return criterion['name'], (result['rating'], result['justification'])
+@@ -128,7 +148,7 @@
+ 
+     print(f"Skipped queries: {len(all_results)}")
+ 
+-    semaphore = asyncio.Semaphore(100)
++    semaphore = asyncio.Semaphore(5)
+ 
+     query_ids = [p.stem for p in folder_path.glob("*.q") if p.stem not in all_results]
+     tasks = [evaluate_query(semaphore, qid, folder_path, model) for qid in query_ids]
+--- a/eval_kpr_async.py
++++ b/eval_kpr_async.py
+@@ -13,6 +13,26 @@
+ load_dotenv("keys.env")
+ client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+ 
++# _retry_parse injected
++import random as _retry_random
++
++async def _retry_parse(**kwargs):
++    for attempt in range(5):
++        try:
++            return await client.beta.chat.completions.parse(**kwargs)
++        except Exception as exc:
++            message = str(exc).lower()
++            status = getattr(exc, "status_code", None)
++            if status != 429 and "rate_limit" not in message and "429" not in message:
++                raise
++            if attempt == 4:
++                raise
++            wait = min(30, 2 ** (attempt + 1)) + _retry_random.random()
++            print(f"Rate limited; retrying in {wait:.1f}s")
++            await asyncio.sleep(wait)
++
++
++
+ 
+ 
+ def create_prompt(key_point, answer):
+@@ -54,11 +74,11 @@
+             {"role": "system", "content": "You are a helpful assistant."},
+             {"role": "user", "content": prompt}
+         ]
+-        response = await client.beta.chat.completions.parse(
++        response = await _retry_parse(
+                     model=model,
+                     messages=chat_pattern,
+                     response_format=KeyPointRecall,
+-                    temperature=0
++                    **({"temperature": 0} if not model.startswith("gpt-5") else {})
+         )
+         result = json.loads(response.choices[0].message.content)
+         return key_point["point_number"], (result['label'], result['justification'])
+@@ -105,7 +125,7 @@
+ 
+     print(f"Skipped queries: {len(all_results)}")
+ 
+-    semaphore = asyncio.Semaphore(100)
++    semaphore = asyncio.Semaphore(5)
+ 
+     query_ids = [p.stem for p in folder_path.glob("*.q") if p.stem not in all_results]
+     query_ids = query_ids
+--- a/eval_citation_async.py
++++ b/eval_citation_async.py
+@@ -18,6 +18,26 @@
+ load_dotenv("keys.env")
+ client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+ 
++# _retry_parse injected
++import random as _retry_random
++
++async def _retry_parse(**kwargs):
++    for attempt in range(5):
++        try:
++            return await client.beta.chat.completions.parse(**kwargs)
++        except Exception as exc:
++            message = str(exc).lower()
++            status = getattr(exc, "status_code", None)
++            if status != 429 and "rate_limit" not in message and "429" not in message:
++                raise
++            if attempt == 4:
++                raise
++            wait = min(30, 2 ** (attempt + 1)) + _retry_random.random()
++            print(f"Rate limited; retrying in {wait:.1f}s")
++            await asyncio.sleep(wait)
++
++
++
+ crawl_config = CrawlerRunConfig(stream=False, verbose=False)
+ browser_config = BrowserConfig(verbose=False)
+ 
+@@ -50,8 +70,12 @@
+ 
+ 
+ async def crawl_urls(urls):
++    print("[CRAWL] Starting browser", flush=True)
+     async with AsyncWebCrawler(config=browser_config) as crawler:
++        print("[CRAWL] Browser ready", flush=True)
++        print(f"[CRAWL] Fetching {urls}", flush=True)
+         results = await crawler.arun_many(urls=urls, config=crawl_config)
++        print("[CRAWL] Fetch complete", flush=True)
+         return [r.markdown if r.success else f"**Error for {r.url}:** {r.error_message}" for r in results]
+ 
+ def create_prompt_extractor(answer):
+@@ -133,12 +157,12 @@
+ async def extract_claims_and_url(openai_semaphore, answer, model):
+     async with openai_semaphore:
+         prompt = create_prompt_extractor(answer)
+-        response = await client.beta.chat.completions.parse(
++        response = await _retry_parse(
+             model=model,
+             messages=[{"role": "system", "content": "You are a helpful assistant."},
+                     {"role": "user", "content": prompt}],
+             response_format=ClaimsModel,
+-            temperature=0
++            **({"temperature": 0} if not model.startswith("gpt-5") else {})
+         )
+         try:
+             return json.loads(response.choices[0].message.content)["claims"]
+@@ -149,12 +173,12 @@
+ async def check_citation_quality(openai_semaphore, claim, docs, model):
+     async with openai_semaphore:
+         prompt = create_prompt_citation_checker(claim, docs)
+-        response = await client.beta.chat.completions.parse(
++        response = await _retry_parse(
+             model=model,
+             messages=[{"role": "system", "content": "You are a helpful assistant."},
+                     {"role": "user", "content": prompt}],
+             response_format=CitationSupport,
+-            temperature=0
++            **({"temperature": 0} if not model.startswith("gpt-5") else {})
+         )
+         try:
+             return json.loads(response.choices[0].message.content)
+@@ -171,7 +195,9 @@
+     if not re.search(url_pattern, answer):
+         return query_id, {"score": 0, "detailed": f"No URLs found in text."}
+ 
++    print(f"[EXTRACT] Starting {query_id}", flush=True)
+     claims_to_urls = await extract_claims_and_url(openai_semaphore, answer, model)
++    print(f"[EXTRACT] Found {len(claims_to_urls)} claims", flush=True)
+ 
+     if not claims_to_urls:
+         return query_id, {"score": 0, "detailed": None}
+@@ -185,7 +211,9 @@
+             # sourceless citation, should not happen but capture still.
+             continue
+ 
++        print(f"[CLAIM] {claim_id}/{len(claims_to_urls)}", flush=True)
+         docs = await crawl_urls(urls)
++        print("[CRAWL] Browser closed", flush=True)
+         if not docs:
+             # This will skip a claim because crawler did not return text for that url.
+             continue
+@@ -194,7 +222,9 @@
+         clean_docs = [re.sub(url_pattern, '', d) for d in docs if d.strip()]
+ 
+         try:
++            print("[JUDGE] Starting API call", flush=True)
+             res = await check_citation_quality(openai_semaphore, claim_text, clean_docs, model)
++            print("[JUDGE] API call complete", flush=True)
+             label = res["support"]
+             justification = res["justification"]
+             if label:

@@ -84,6 +84,10 @@ def run_deep_research_gym(
         result["reason"] = located.reason
         return result
     gym_root = located.path
+    if os.environ.get("DRG_RECOVERY") == "1":
+        gym_root = Path("third_party/deepresearchgym_recovery").resolve()
+        assert (gym_root / "eval_citation_async.py").is_file()
+
     result["repo"] = str(gym_root)
 
     if not os.environ.get("OPENAI_API_KEY"):
@@ -120,12 +124,22 @@ def _quality(
     judge_model: str,
     timeout_s: float | None,
 ) -> dict[str, Any]:
+    if os.environ.get("DRG_RECOVERY") == "1":
+        cached = out_dir / f"quality_{judge_model}.json"
+        try:
+            saved = json.loads(cached.read_text())
+            stats = aggregate_gym_quality(saved)
+            if stats.get("n") == len(list(export_dir.glob("*.a"))) > 0:
+                print(f"[RECOVERY] Reusing {cached}", flush=True)
+                return {**stats, "path": str(cached)}
+        except Exception:
+            pass
+
     try:
         mod = _import_gym_module(gym_root, "eval_quality_async")
-        # Upstream signature is (report_dir, model, num_workers=32). The report
-        # dir is the folder that holds the .q/.a files, not its parent.
+        # Upstream expects the report folder name and its parent directory.
         results = _run_async(
-            mod.evaluate_folder_async(str(export_dir), judge_model),
+            mod.evaluate_folder_async(export_dir.name, judge_model, str(export_dir.resolve().parent)),
             timeout_s=timeout_s,
         )
     except Exception as e:
@@ -155,11 +169,22 @@ def _kpr(
             ),
         }
 
+    if os.environ.get("DRG_RECOVERY") == "1":
+        cached = out_dir / f"relevance_{judge_model}.json"
+        try:
+            saved = json.loads(cached.read_text())
+            stats = aggregate_gym_kpr(saved)
+            if stats.get("n") == len(list(export_dir.glob("*.a"))) > 0:
+                print(f"[RECOVERY] Reusing {cached}", flush=True)
+                return {**stats, "path": str(cached)}
+        except Exception:
+            pass
+
     try:
         mod = _import_gym_module(gym_root, "eval_kpr_async")
-        # Upstream signature is (report_dir, model, key_point_dir, num_workers=32).
+        # Upstream expects the folder name, model, parent directory and key-point directory.
         results = _run_async(
-            mod.evaluate_folder_async(str(export_dir), judge_model, str(key_points)),
+            mod.evaluate_folder_async(export_dir.name, judge_model, str(export_dir.resolve().parent), str(Path(key_points).resolve())),
             timeout_s=timeout_s,
         )
     except Exception as e:
@@ -181,7 +206,7 @@ def _citation(
         mod = _import_gym_module(gym_root, "eval_citation_async")
         # Unlike quality / KPR, upstream returns (per_query_results, average).
         results = _run_async(
-            mod.evaluate_folder_async(str(export_dir), judge_model),
+            mod.evaluate_folder_async(export_dir.name, judge_model, str(export_dir.resolve().parent)),
             timeout_s=timeout_s,
         )
     except Exception as e:
