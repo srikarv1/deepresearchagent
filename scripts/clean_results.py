@@ -438,7 +438,7 @@ def latex(results: dict) -> str:
 def _rounds(run: Path) -> list[dict]:
     f = run / "gpt_researcher" / f"{run.name.split('-s')[0]}.json"
     try:
-        return json.loads(f.read_text()).get("rounds") or []
+        return json.loads(f.read_text(encoding="utf-8")).get("rounds") or []
     except Exception:
         return []
 

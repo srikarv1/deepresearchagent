@@ -134,7 +134,8 @@ def main() -> None:
             t0 = time.time()
             with open(d / "judge.log", "w") as log:
                 try:
-                    r = subprocess.run([".venv/bin/adr", "evaluate", str(d), "--official", "deep_research_bench",
+                    # str(Path(...)): Windows' CreateProcess cannot start ".venv/bin/adr" (forward slashes).
+                    r = subprocess.run([str(Path(".venv/bin/adr")), "evaluate", str(d), "--official", "deep_research_bench",
                                         "-c", a.config], stdout=log, stderr=subprocess.STDOUT, env=env,
                                        timeout=a.timeout)
                     ok = r.returncode == 0 and done(d)
