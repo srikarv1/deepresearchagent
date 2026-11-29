@@ -80,7 +80,9 @@ def score_ready(run, bench):
         score = mod.B['scores'](run)
     except (KeyError, TypeError, ValueError):
         return False
-    if score is None or not all(k in score and math.isfinite(score[k]) for k in mod.B['metrics']):
+    # Older completed Gym exports omit two breakdown columns but have official Overall.
+    required = [k for k in mod.B['metrics'] if k not in ('Balance', 'Insightfulness')]
+    if score is None or not all(k in score and math.isfinite(score[k]) for k in required):
         return False
     if bench == 'drg':
         q = run.name.split('-s')[0]

@@ -257,7 +257,7 @@ def test_reporting_contains_every_metric_and_full_token_split(study, tmp_path):
     target = tmp_path / 'reports'
     mod.table(tmp_path, target)
     md, tex = (target / 'RESULTS.md').read_text(), (target / 'results.tex').read_text()
-    assert all(metric in md and metric in tex for metric in ('Clarity', 'Breadth', 'Depth', 'Support', 'KPR', 'Citation'))
+    assert all(metric in md and metric in tex for metric in ('Clarity', 'Breadth', 'Depth', 'Support', 'Balance', 'Insightfulness', 'KPR', 'Citation'))
     assert all(label in md for label in ('Research in', 'Research out', 'Orch in', 'Orch out', 'Writer in', 'Writer out'))
     assert 'every method spends the full' not in tex
     assert 'Matched allowance' in tex and 'assumed rates' in tex and '250K input guard' in tex

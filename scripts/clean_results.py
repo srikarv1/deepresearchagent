@@ -25,7 +25,8 @@ import sys
 from pathlib import Path
 
 PRICE_IN, PRICE_OUT = 1.0, 5.0  # Assumed dollars per million generation tokens.
-METRICS = ("Overall", "KPR", "KPC", "Citation", "Clarity", "Breadth", "Depth", "Support")
+GYM_CRITERIA = ("Clarity", "Breadth", "Depth", "Support", "Balance", "Insightfulness")
+METRICS = ("Overall", "KPR", "KPC", "Citation", *GYM_CRITERIA)
 ARM_ORDER = ("none", "extractive", "prompted", "prompted_scores", "bc", "dpo")
 ARM_NAME = {"none": "No pruning", "extractive": "Extractive", "prompted": "Prompted",
             "prompted_scores": "Prompted (scores)", "bc": "PILOT (BC)", "dpo": "PILOT (DPO)"}
@@ -49,7 +50,7 @@ def gym_scores(run: Path) -> dict | None:
     if not (q.get("n") and k.get("n") and c.get("n")):
         return None
     crit = q.get("per_criterion") or {}
-    row = {m: float(crit[m]["average_rating"]) for m in ("Clarity", "Breadth", "Depth", "Support") if m in crit}
+    row = {m: float(crit[m]["average_rating"]) for m in GYM_CRITERIA if m in crit}
     row.update(Overall=float(q["average_normalized_score"]), KPR=float(k["average_support_rate"]),
                KPC=float(k.get("average_contradicted_rate") or 0.0), Citation=float(c["average_citation_score"]))
     return row
@@ -187,7 +188,8 @@ def per_report(entry, metric):
 
 
 def judge_sd(entries, metric):
-    sds = [st.stdev([s[metric] for s in e["scores"]]) for e in entries if len(e["scores"]) >= 2]
+    samples = ([s[metric] for s in e["scores"] if metric in s] for e in entries)
+    sds = [st.stdev(values) for values in samples if len(values) >= 2]
     return (sum(x * x for x in sds) / len(sds)) ** 0.5 if sds else None
 
 
