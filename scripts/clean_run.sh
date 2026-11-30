@@ -56,27 +56,14 @@ case $BENCH in
        DEV_QUERIES=${DEV_QUERIES:-"71,72,73"} ;;
   *) echo "BENCH must be drg or drb, got '$BENCH'" >&2; exit 1 ;;
 esac
-adapter_suffix=teacher
-if [ "${STUDY_200K:-0}" = 1 ]; then
-  [ "$BENCH" = drg ] || { echo "STUDY_200K requires DRG" >&2; exit 1; }
-  adapter_suffix=teacher-200k
-  ROOT=${ROOT:-runs/clean_drg_200k_candidate}
-  [ "$ROOT" != runs/clean_drg ] || { echo "Use a separate candidate results directory" >&2; exit 1; }
-  BUDGETS=200000
-  STOPPERS=''
-  QUERIES=$(.venv/bin/python - <<'PYIDS'
-import hashlib, json
-from pathlib import Path
-split = json.loads(Path('data/benchmarks/deep_research_gym/splits.json').read_text())
-pilot = set("170566 313168 331361 390111 442352 546111 757743 758081 832775 883054".split())
-ids = set(map(str, split['test'])) - pilot - set(map(str, split['train'] + split['val']))
-ordered = sorted(ids, key=lambda q: hashlib.sha256(q.encode()).hexdigest())
-if len(ordered) < 10:
-    raise ValueError('Need ten fresh test queries')
-print(','.join(ordered[:10]))
-PYIDS
-)
-fi
+BC_ADAPTER_MODEL=${BC_ADAPTER_MODEL:-pilot-bc-teacher}
+DPO_ADAPTER_MODEL=${DPO_ADAPTER_MODEL:-pilot-dpo-teacher}
+adapter_model() {
+  case "$1" in
+    bc) echo "$BC_ADAPTER_MODEL" ;;
+    dpo) echo "$DPO_ADAPTER_MODEL" ;;
+  esac
+}
 ROOT=${ROOT:-runs/clean_$BENCH}
 BUDGETS=${BUDGETS:-"100000 150000 200000"}
 ARMS=${ARMS:-"none extractive prompted prompted_scores bc dpo"}
@@ -151,16 +138,17 @@ except Exception as e:
     print(f"Sol check: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr); sys.exit(1)
 PY
   if echo " $ARMS " | grep -Eq " (bc|dpo) "; then
-    local ok=1
-    for m in "pilot-bc-$adapter_suffix" "pilot-dpo-$adapter_suffix"; do
+    local ok=1 arm m
+    for arm in $ARMS; do
+      case "$arm" in bc|dpo) m=$(adapter_model "$arm") ;; *) continue ;; esac
       curl -fsS -m 20 -H "Authorization: Bearer ${GR_ORCH_LLM_API_KEY:-EMPTY}" \
-        "${GR_ORCH_LLM_BASE_URL:-http://unset}/models" 2>/dev/null | grep -q "\"$m\"" || ok=0
+        "${GR_ORCH_LLM_BASE_URL:-http://unset}/models" 2>/dev/null | grep -Fq "\"$m\"" || ok=0
     done
     if [ $ok = 0 ]; then
       if [ "${SKIP_LEARNED:-0}" = 1 ]; then
         ARMS=$(echo " $ARMS " | sed 's/ bc / /; s/ dpo / /' | xargs); log "WARN vLLM adapters unreachable: running without bc/dpo"
       else
-        log "FAIL GR_ORCH_LLM_BASE_URL does not serve pilot-bc-teacher / pilot-dpo-teacher (SKIP_LEARNED=1 to run without them)"; fail=1
+        log "FAIL GR_ORCH_LLM_BASE_URL does not serve the requested adapters (SKIP_LEARNED=1 to run without them)"; fail=1
       fi
     fi
   fi
@@ -184,8 +172,8 @@ run_arm() {
   fi
   case $arm in
     bc|dpo) policy=learned
-      if [ "${STUDY_200K:-0}" = 1 ]; then extra+=(--env GR_LEARNED_BUDGET_IN_STATE=1); fi
-      extra+=(--env "GR_ORCH_LLM_BASE_URL=${GR_ORCH_LLM_BASE_URL:-}" --env "GR_ORCH_LLM_MODEL=pilot-$arm-$adapter_suffix"
+      if [ -n "${GR_LEARNED_BUDGET_IN_STATE:-}" ]; then extra+=(--env "GR_LEARNED_BUDGET_IN_STATE=$GR_LEARNED_BUDGET_IN_STATE"); fi
+      extra+=(--env "GR_ORCH_LLM_BASE_URL=${GR_ORCH_LLM_BASE_URL:-}" --env "GR_ORCH_LLM_MODEL=$(adapter_model "$arm")"
               --env "GR_ORCH_LLM_API_KEY=${GR_ORCH_LLM_API_KEY:-EMPTY}" --env "GR_ORCH_LLM_PROVIDER=openai") ;;
     *)
       # The GPU URL is configured globally for preflight. Baselines must still

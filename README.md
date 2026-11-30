@@ -208,24 +208,20 @@ queries after reserving three Bench questions for calibration.
 Preflight checks both GPU adapters, credentials, Tavily balance, the patched
 DRB judge and any existing DRB watcher before paid execution.
 
-### 200K learned-policy candidate
+### Budget-aware learned policies
 
-Use `scripts/prepare_200k_preferences.py INPUT.jsonl NEW_DIR` on independently
-judged candidate actions from training and validation queries. Each state must
-record its actual weighted research spend. The input format is in the script.
-Use the same checkpoint, writer, evidence allowance, report-length target and
-judge configuration for all candidate actions. Choose by mean six-criterion
-Overall over three passes, dropping ambiguous top ties and pairs where the
-winning report has lower Support than the rejected report. BC training gives
-rounds two and later double weight. Validation keeps each checkpoint once.
+Run `python scripts/prepare_preferences.py INPUT.jsonl NEW_DIR` with judged
+alternatives from the same checkpoint. Each prompt must record its actual
+budget, spend and remaining allowance. The exporter checks writer allowances,
+judge pass counts and the DRG rubric across candidates. It uses mean Overall,
+drops tied winners and rejects pairs where the winning action has lower Support.
+Each eligible checkpoint contributes one BC example and one DPO pair.
+Use `--split-file` to supply train, val and test query IDs. Reserved pilot
+queries remain excluded from training and validation.
 
-Place the four outputs in the training notebook's `data/gym_teacher_200k`
-directory on Drive. Set `STUDY_200K=1` in the notebook environment for training
-and serving, and in the shell running `scripts/clean_run.sh` for evaluation.
-This uses distinct adapter names, shows the learned policy remaining budget,
-and runs the 200K matched-allowance condition on the designated test split.
-Reuse the calibrated DRG prompted-score thresholds. For each learned policy,
-report paired Overall differences against each prompted baseline, both 95%
-query-bootstrap intervals, and the count of queries beating both. Define a
-consistent win in advance as two intervals above zero and a strict majority
-of per-query wins against both. Report actual spend alongside quality.
+Upload the four generated files under the training notebook’s
+`data/$PILOT_CORPUS` directory. Set the same corpus name for training and
+serving. Supply matching `BC_ADAPTER_MODEL` and `DPO_ADAPTER_MODEL` names to
+the server and runner. For evaluation, select `ROOT`, `QUERIES`, `BUDGETS`,
+`ARMS` and `STOPPERS` explicitly and use a fresh results root for new adapters.
+Set `GR_LEARNED_BUDGET_IN_STATE=1` for policies trained with budget text.
