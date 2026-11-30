@@ -24,6 +24,7 @@ import re
 import statistics as st
 import sys
 from pathlib import Path
+from fractions import Fraction
 
 PRICE_IN, PRICE_OUT = 1.0, 5.0  # Assumed dollars per million generation tokens.
 GYM_CRITERIA = ("Clarity", "Breadth", "Depth", "Support", "Balance", "Insightfulness")
@@ -78,8 +79,35 @@ def gym_scores(run: Path) -> dict | None:
         return None
     crit = q.get("per_criterion") or {}
     row = {m: float(crit[m]["average_rating"]) for m in GYM_CRITERIA if m in crit}
-    row.update(Overall=float(q["average_normalized_score"]), KPR=float(k["average_support_rate"]),
-               KPC=float(k.get("average_contradicted_rate") or 0.0), Citation=float(c["average_citation_score"]))
+    overall = float(q["average_normalized_score"])
+    # Summaries round each pass before averaging. Recover exact rubric totals
+    # when the judge artifact accompanies the run (including relocated runs).
+    filename = Path(q["path"]).name if q.get("path") else f"quality_{g.get('judge_model')}.json"
+    raw = run / "metrics/deep_research_gym" / filename
+    if raw.is_file():
+        qid = run.name.split("-s")[0]
+        judged = json.loads(raw.read_text())
+        if set(judged) != {qid}:
+            raise ValueError(f"Unexpected quality judge query: {run}")
+        scores = judged[qid]["scores"]
+        ratings = {}
+        for key, value in scores.items():
+            rating = value[0] if isinstance(value, list) and value else value
+            if isinstance(rating, dict):
+                rating = rating.get("rating")
+            if type(rating) is not int or not 0 <= rating <= 10:
+                raise ValueError(f"Invalid raw quality rating: {raw}")
+            ratings[key] = rating
+        if not ratings or any(ratings.get(key) != val for key, val in row.items()):
+            raise ValueError(f"Quality breakdown differs from raw judge ratings: {run}")
+        exact = Fraction(10 * sum(ratings.values()), len(ratings))
+        if round(float(exact), 4) != overall:
+            raise ValueError(f"Overall differs from raw judge ratings: {run}")
+        overall = exact
+        row.update({k: ratings[k] for k in GYM_CRITERIA if k in ratings})
+    row.update(Overall=overall, KPR=float(k["average_support_rate"]), Citation=float(c["average_citation_score"]))
+    if k.get("average_contradicted_rate") is not None:
+        row["KPC"] = float(k["average_contradicted_rate"])
     return row
 
 
@@ -149,12 +177,20 @@ def run_facts(run: Path, arm: str) -> dict:
     paid_out = r_out + w_out + (0 if arm in LOCAL_ORCH else o_out)
     cuts = sum(int(wc.get(k) or 0) for k in ("evidence_words_cut_by_window", "evidence_words_cut_by_item_cap",
                                              "learnings_words_cut_by_share", "words_cut_by_window"))
+    words = _body_words(t.get("report"))
+    low, high = rl.get("low"), rl.get("high")
+    ctx_limit = (fs.get("orchestration") or {}).get("GR_CONTEXT_BUDGET_TOKENS")
     return {
+        "context_budget_tokens": int(ctx_limit) if ctx_limit is not None else None,
+        "length_in_range": low <= words <= high if None not in (low, high, words) else None,
+        "length_low": low, "length_high": high,
         "has_report": bool(t.get("report")),
         "research_in": r_in, "research_out": r_out, "orch_in": o_in, "orch_out": o_out,
         "writer_in": w_in, "writer_out": w_out,
         "research_spend": rb.get("research_spend"), "budget": rb.get("research_budget"),
         "exhausted": rb.get("exhausted"), "exhausted_at_round": rb.get("exhausted_at_round"),
+        "output_weight": rb.get("output_weight"),
+        "orch_in_budget": "orchestrator" not in rb.get("excluded_usage_tags", ["orchestrator"] if arm in LOCAL_ORCH else []),
         "over_budget": rb.get("spend_over_budget"), "terminate_ignored": rb.get("terminate_ignored"),
         "cancelled_subqueries": rb.get("cancelled_subqueries"),
         "cost_usd": (paid_in * PRICE_IN + paid_out * PRICE_OUT) / 1e6,
@@ -162,7 +198,7 @@ def run_facts(run: Path, arm: str) -> dict:
         "wall_s": fs.get("wall_s") or lat.get("wall_s"), "capacity_wait_s": lat.get("capacity_wait_s"),
         "words_collected": wc.get("words_collected"), "words_cut": cuts,
         "writer_context_tokens": wc.get("context_tokens"),
-        "report_words": _body_words(t.get("report")), "report_in_range": rl.get("in_range_first"),
+        "report_words": words, "report_in_range": rl.get("in_range_first"),
         "rounds": fs.get("num_rounds"),
         "net_retries": _net_retries(run),
     }
@@ -217,7 +253,7 @@ def boot(diffs, n=4000):
 
 def per_report(entry, metric):
     vals = [s[metric] for s in entry["scores"] if metric in s]
-    return st.mean(vals) if vals else None
+    return float(st.mean(vals)) if vals else None
 
 
 def judge_sd(entries, metric):
@@ -251,7 +287,9 @@ def check(root: Path, query: str | None) -> int:
                     # A paid orchestrator's last checkpoint runs after the budget is reached; that
                     # spend gathers no evidence. Fail only if search/reading research itself (all
                     # research minus orchestration) overshoots by >5%, or the total by >12%.
-                    orch = 0 if arm in LOCAL_ORCH else f["orch_in"] + 5 * f["orch_out"]
+                    if f["orch_in_budget"] and f["orch_out"] and f["output_weight"] is None:
+                        hard.append(f"{tag}: missing recorded output weight")
+                    orch = (f["orch_in"] + (f["output_weight"] or 0) * f["orch_out"]) if f["orch_in_budget"] else 0
                     search_over = (f["research_spend"] or 0) - orch - f["budget"]
                     if search_over > 0.05 * f["budget"] or f["over_budget"] > 0.12 * f["budget"]:
                         hard.append(f"{tag}: research {f['over_budget']:.0f} over budget "
@@ -261,8 +299,8 @@ def check(root: Path, query: str | None) -> int:
                                     f"checkpoint (search/reading research {search_over + f['budget']:.0f})")
                 if mode == "equal" and f["budget"] and not f["exhausted"]:
                     warn.append(f"{tag}: research finished below the budget (full research < budget; spend differs)")
-                if f["report_words"] is not None and not (2700 <= f["report_words"] <= 3300):
-                    warn.append(f"{tag}: report {f['report_words']} words, outside 3000 +/- 10%")
+                if f["length_in_range"] is False:
+                    warn.append(f"{tag}: report {f['report_words']} words, outside {f['length_low']}–{f['length_high']}")
                 if f["research_spend"] is None:
                     hard.append(f"{tag}: no research_budget record (fork / harness not up to date?)")
                 lines.append(f"{tag}: spend {f['research_spend'] or 0:,.0f}/{f['budget'] or 0:,} "
@@ -366,8 +404,8 @@ def full_markdown(results: dict) -> str:
             for metric in B['delta']:
                 ci = r.get(f'd{metric}_ci')
                 if ci:
-                    deltas.append([ARM_NAME[arm], metric, number(r.get(f'd{metric}')),
-                                   f"[{ci[0]:+.2f}, {ci[1]:+.2f}]"])
+                    deltas.append([ARM_NAME[arm], metric, f"{r[f'd{metric}']:+.{nd(metric) + 1}f}",
+                                   f"[{ci[0]:+.{nd(metric) + 1}f}, {ci[1]:+.{nd(metric) + 1}f}]"])
         lines += grid(['Method', *[B['labels'].get(m, m) for m in B['metrics']],
                        'Scored/reports', '3-pass reports'], quality)
         lines += [f"### {setting}: tokens and timing", "",

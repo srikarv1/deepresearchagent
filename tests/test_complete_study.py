@@ -303,3 +303,44 @@ def test_pooled_sd_accounts_for_missing_pass(study):
     mod = study.load_results('drg')
     entries = [{'scores': [{'KPR': x} for x in values]} for values in [[0, 2], [5, 5, 5], [1]]]
     assert mod.judge_sd(entries, 'KPR') == pytest.approx((2 / 3) ** 0.5)
+
+
+def test_raw_judge_ties_survive_pass_averaging(study, tmp_path):
+    mod = study.load_results('drg')
+    q = '170566'
+    reports = []
+    for side, totals in enumerate(((37, 37, 40), (38, 38, 38))):
+        passes = []
+        for i, total in enumerate(totals):
+            run = tmp_path / str(side) / str(i) / f'{q}-s0'
+            report(run)
+            scores(run)
+            path = run / 'metrics/summary.json'
+            summary = study.read(path)
+            g = summary['official']['deep_research_gym']
+            g['judge_model'] = 'fixture'
+            ratings = dict.fromkeys(mod.GYM_CRITERIA, 6)
+            ratings['Support'] += total - sum(ratings.values())
+            g['quality']['per_criterion'] = {k: {'average_rating': v} for k, v in ratings.items()}
+            g['quality']['average_normalized_score'] = round(total * 10 / len(ratings), 4)
+            write_json(path, summary)
+            write_json(run / 'metrics/deep_research_gym/quality_fixture.json',
+                       {q: {'scores': {k: [v, 'fixture'] for k, v in ratings.items()}}})
+            passes.append(mod.gym_scores(run))
+        reports.append(mod.per_report({'scores': passes}, 'Overall'))
+    assert reports[0] == reports[1]
+    g['quality']['average_normalized_score'] += 1
+    write_json(path, summary)
+    with pytest.raises(ValueError, match='Overall differs'):
+        mod.gym_scores(run)
+
+
+def test_filled_reports_are_a_separate_arm(study, tmp_path, job):
+    run = tmp_path / 'run'
+    report(run)
+    assert study.compatible(run, job)
+    path = run / 'trajectories/170566.json'
+    data = study.read(path)
+    data['final_stats']['writer_context']['fill_mode'] = 'relevance'
+    write_json(path, data)
+    assert not study.compatible(run, job)

@@ -114,6 +114,15 @@ def test_dry_run_does_not_log_the_gpu_key(runner):
     assert "[redacted]" in result.stdout
 
 
+def test_final_fill_is_off_unless_chosen_and_never_inherited(runner):
+    _, run = runner
+    off = run('run_arm "$ROOT/equal_200k" none 200000 1 "1"', DRYRUN="1", GR_FINAL_FILL="relevance")
+    assert off.returncode == 0 and "GR_FINAL_FILL=relevance" not in off.stdout
+    assert "GR_FINAL_FILL=" in off.stdout
+    on = run('run_arm "$ROOT/equal_200k" none 200000 1 "1"', DRYRUN="1", FINAL_FILL="relevance")
+    assert "GR_FINAL_FILL=relevance" in on.stdout
+
+
 def _results():
     spec = importlib.util.spec_from_file_location("clean_results", REPO / "scripts/clean_results.py")
     mod = importlib.util.module_from_spec(spec)

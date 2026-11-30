@@ -37,6 +37,9 @@
 #   JOBS                     parallel arm processes (default 6)
 #   ROOT                     default runs/clean_<bench>
 #   SKIP_LEARNED=1           drop bc/dpo if the vLLM server is not reachable
+#   FINAL_FILL=relevance     fill each policy's unused evidence allowance with the most relevant pages it
+#                            retrieved but did not keep (default off; needs a fork with GR_FINAL_FILL).
+#                            Default ROOT becomes runs/clean_<bench>_fill. Run the baselines with it too.
 #   DRYRUN=1                 print the runs it would start, spend nothing
 #   CONTEXT_BUDGET           tokens of evidence a pruning method may keep (default 50000, the config's value)
 # Credentials as in scripts/sol_budget.sh (Sol; DEEPRESEARCHGYM_API_KEY for drg,
@@ -56,7 +59,15 @@ case $BENCH in
        DEV_QUERIES=${DEV_QUERIES:-"71,72,73"} ;;
   *) echo "BENCH must be drg or drb, got '$BENCH'" >&2; exit 1 ;;
 esac
-ROOT=${ROOT:-runs/clean_$BENCH}
+BC_ADAPTER_MODEL=${BC_ADAPTER_MODEL:-pilot-bc-teacher}
+DPO_ADAPTER_MODEL=${DPO_ADAPTER_MODEL:-pilot-dpo-teacher}
+adapter_model() {
+  case "$1" in
+    bc) echo "$BC_ADAPTER_MODEL" ;;
+    dpo) echo "$DPO_ADAPTER_MODEL" ;;
+  esac
+}
+ROOT=${ROOT:-runs/clean_$BENCH${FINAL_FILL:+_fill}}   # filled runs get their own root: resume skips by file name
 BUDGETS=${BUDGETS:-"100000 150000 200000"}
 ARMS=${ARMS:-"none extractive prompted prompted_scores bc dpo"}
 JOBS=${JOBS:-6}
@@ -88,6 +99,11 @@ preflight() {
   grep -q NO_WORD_CAP "$fork/gpt_researcher/skills/deep_research.py" 2>/dev/null \
     && grep -q GR_RESEARCH_BUDGET "$fork/gpt_researcher/skills/deep_research.py" \
     || { log "FAIL fork lacks GR_RESEARCH_BUDGET / uncapped writer: git -C $fork switch aadya/drb-azure-flex && git -C $fork pull"; fail=1; }
+  if [ -n "${FINAL_FILL:-}" ]; then
+    [ "$FINAL_FILL" = relevance ] || { log "FAIL FINAL_FILL must be relevance or unset, got '$FINAL_FILL'"; fail=1; }
+    grep -q GR_FINAL_FILL "$fork/gpt_researcher/skills/deep_research.py" 2>/dev/null \
+      || { log "FAIL fork has no GR_FINAL_FILL: the setting would be ignored"; fail=1; }
+  fi
   [ -n "${OPENAI_API_KEY:-}" ] || { log "FAIL no Sol key"; fail=1; }
   if [ "$BENCH" = drg ]; then
     [ -n "${DEEPRESEARCHGYM_API_KEY:-}" ] || { log "FAIL no DEEPRESEARCHGYM_API_KEY"; fail=1; }
@@ -130,16 +146,17 @@ except Exception as e:
     print(f"Sol check: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr); sys.exit(1)
 PY
   if echo " $ARMS " | grep -Eq " (bc|dpo) "; then
-    local ok=1
-    for m in pilot-bc-teacher pilot-dpo-teacher; do
+    local ok=1 arm m
+    for arm in $ARMS; do
+      case "$arm" in bc|dpo) m=$(adapter_model "$arm") ;; *) continue ;; esac
       curl -fsS -m 20 -H "Authorization: Bearer ${GR_ORCH_LLM_API_KEY:-EMPTY}" \
-        "${GR_ORCH_LLM_BASE_URL:-http://unset}/models" 2>/dev/null | grep -q "\"$m\"" || ok=0
+        "${GR_ORCH_LLM_BASE_URL:-http://unset}/models" 2>/dev/null | grep -Fq "\"$m\"" || ok=0
     done
     if [ $ok = 0 ]; then
       if [ "${SKIP_LEARNED:-0}" = 1 ]; then
         ARMS=$(echo " $ARMS " | sed 's/ bc / /; s/ dpo / /' | xargs); log "WARN vLLM adapters unreachable: running without bc/dpo"
       else
-        log "FAIL GR_ORCH_LLM_BASE_URL does not serve pilot-bc-teacher / pilot-dpo-teacher (SKIP_LEARNED=1 to run without them)"; fail=1
+        log "FAIL GR_ORCH_LLM_BASE_URL does not serve the requested adapters (SKIP_LEARNED=1 to run without them)"; fail=1
       fi
     fi
   fi
@@ -158,14 +175,17 @@ run_arm() {
     # The agent config sets a 1,500-word per-page cut; the environment wins, so turn it off here.
     --env "GR_FINAL_ITEM_MAX_WORDS=0"
     # How much evidence a pruning method may keep (no pruning keeps everything).
-    --env "GR_CONTEXT_BUDGET_TOKENS=${CONTEXT_BUDGET:-50000}")
+    --env "GR_CONTEXT_BUDGET_TOKENS=${CONTEXT_BUDGET:-50000}"
+    # Always set, so a value left in the shell or .env cannot change a run.
+    --env "GR_FINAL_FILL=${FINAL_FILL:-}")
   # Thresholds of the scored prompted orchestrator, from the tune stage.
   if [ "$arm" = prompted_scores ] && [ -f "$ROOT/thresholds.env" ]; then
     while IFS= read -r kv; do [ -n "$kv" ] && extra+=(--env "$kv"); done < "$ROOT/thresholds.env"
   fi
   case $arm in
     bc|dpo) policy=learned
-      extra+=(--env "GR_ORCH_LLM_BASE_URL=${GR_ORCH_LLM_BASE_URL:-}" --env "GR_ORCH_LLM_MODEL=pilot-$arm-teacher"
+      if [ -n "${GR_LEARNED_BUDGET_IN_STATE:-}" ]; then extra+=(--env "GR_LEARNED_BUDGET_IN_STATE=$GR_LEARNED_BUDGET_IN_STATE"); fi
+      extra+=(--env "GR_ORCH_LLM_BASE_URL=${GR_ORCH_LLM_BASE_URL:-}" --env "GR_ORCH_LLM_MODEL=$(adapter_model "$arm")"
               --env "GR_ORCH_LLM_API_KEY=${GR_ORCH_LLM_API_KEY:-EMPTY}" --env "GR_ORCH_LLM_PROVIDER=openai") ;;
     *)
       # The GPU URL is configured globally for preflight. Baselines must still

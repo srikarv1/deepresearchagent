@@ -207,3 +207,44 @@ queries after reserving three Bench questions for calibration.
 
 Preflight checks both GPU adapters, credentials, Tavily balance, the patched
 DRB judge and any existing DRB watcher before paid execution.
+
+### Budget-aware learned policies
+
+Run `python scripts/prepare_preferences.py INPUT.jsonl NEW_DIR` with judged
+alternatives from the same checkpoint. Each prompt must record its actual
+budget, spend and remaining allowance. The exporter checks writer allowances,
+judge pass counts and the DRG rubric across candidates. It uses mean Overall,
+drops tied winners and rejects pairs where the winning action has lower Support.
+Each eligible checkpoint contributes one BC example and one DPO pair.
+Use `--split-file` to supply train, val and test query IDs. Reserved pilot
+queries remain excluded from training and validation.
+
+Upload the four generated files under the training notebook’s
+`data/$PILOT_CORPUS` directory. Set the same corpus name for training and
+serving. Supply matching `BC_ADAPTER_MODEL` and `DPO_ADAPTER_MODEL` names to
+the server and runner. For evaluation, select `ROOT`, `QUERIES`, `BUDGETS`,
+`ARMS` and `STOPPERS` explicitly and use a fresh results root for new adapters.
+Set `GR_LEARNED_BUDGET_IN_STATE=1` for policies trained with budget text.
+
+For offline evidence-retention training, run
+`python scripts/efficient_teacher.py --rollouts ROLLOUT_DIR --output NEW_CORPUS`.
+The default `coverage` target keeps supporting pages while they fit the context
+budget in the prompt. Each extra page for a key point counts less than the last.
+DPO prefers the selection with more support among alternatives from the same
+state that fit the same budget. It never prefers one for using fewer tokens.
+`--objective minimum --redundancy N` (needs the `teacher` extra) rebuilds the
+fewest-token target for ablations. Training rollouts link fewer corroborating
+pages to lower key-point recall, so it isn't recommended for new adapters.
+Neither target changes ALLOC or DECISION, so neither teaches when to stop.
+Cached support labels are used only to build training and development targets.
+The four files use the training notebook's corpus layout.
+
+For judged alternative rollouts, pass `--quality-and-tokens` to
+`prepare_preferences.py`. Supply measured `paid_research_input_tokens` and
+`paid_research_output_tokens` per completed candidate under the same accounting
+boundary. This mode requires higher Overall, at least equal Support, and fewer
+total paid research tokens. The budget's weighted spend and report-generation
+cost are separate measures. Use stop-respected evaluation to measure voluntary
+research savings and paired held-out reports to evaluate quality.
+
+Use `PILOT_CORPUS` to select the generated corpus in the notebook. These retention-only checkpoints use the original state format. Leave `GR_LEARNED_BUDGET_IN_STATE` disabled for these adapters.

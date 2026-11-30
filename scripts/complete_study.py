@@ -147,6 +147,8 @@ def compatible(run, job):
         return False
     if wc.get('writer_max_input_tokens') != 250000 or wc.get('hard_cap_trimmed') or wc.get('word_cap') is not None:
         return False
+    if wc.get('fill_mode'):  # GR_FINAL_FILL runs are a separate arm
+        return False
     if orch.get('GR_ORCH_SEED') != '0':
         return False
     model_names = set(fs.get('tokens_by_model', {}))
@@ -538,15 +540,18 @@ def offline_reports(source, output, proposed):
                     audit.append({'setting': f'{mode}_{budget}k', 'arm': arm, 'query': q,
                                   'passes': len(e['scores']), 'spend': f['research_spend'], 'allowance': f['budget'],
                                   'overshoot': (f['research_spend'] - f['budget']) if f['research_spend'] is not None and f['budget'] else None,
-                                  'report_words': f['report_words'], 'length_in_range': 2700 <= (f['report_words'] or 0) <= 3300,
+                                  'report_words': f['report_words'], 'length_in_range': f['length_in_range'],
                                   'final_context_words_cut': f['words_cut'],
                                   'max_evidence_depth': max(depths) if depths else None,
-                                  'checkpoint_context_target_exceeded': sum(m.get('context_tokens_after', 0) > 50000 for m in metas),
+                                  'checkpoint_context_target_exceeded': (sum(m['context_tokens_after'] > f['context_budget_tokens'] for m in metas)
+                                      if metas and f['context_budget_tokens'] is not None and
+                                      all(m.get('context_tokens_after') is not None for m in metas) else None),
                                   'orchestrator_parse_failures': sum(bool(m.get('parse_failure')) for m in metas),
                                   'KPR_judge_sd': st.stdev(kp) if len(kp) > 1 else None})
         atomic_json(root / 'AUDIT.json', audit)
         summary[bench] = {'reports': len(audit), 'three_pass_reports': sum(r['passes'] == 3 for r in audit),
-                          'length_outliers': sum(not r['length_in_range'] for r in audit),
+                          'length_outliers': sum(r['length_in_range'] is False for r in audit),
+                          'length_range_unknown': sum(r['length_in_range'] is None for r in audit),
                           'KPR_sd_at_least_2_7': sum((r['KPR_judge_sd'] or 0) >= 2.7 for r in audit),
                           'reports_reaching_depth_3': sum((r['max_evidence_depth'] or 0) >= 3 for r in audit)}
         lines = ['# BC/DPO versus prompted', '', 'Paired differences on the same questions; intervals resample questions. '
@@ -561,7 +566,10 @@ def offline_reports(source, output, proposed):
                     if len(diffs) >= 3:
                         lo, hi = mod.boot(diffs)
                         lines.append(f'- {mode} {budget}K, {arm} minus {comparator}, {metric}: '
-                                     f'{st.mean(diffs):+.2f} [{lo:+.2f}, {hi:+.2f}], n={len(diffs)}.')
+                                     f'{st.mean(diffs):+.{mod.nd(metric) + 1}f} '
+                                     f'[{lo:+.{mod.nd(metric) + 1}f}, {hi:+.{mod.nd(metric) + 1}f}], n={len(diffs)}, '
+                                     f'wins={sum(d > 0 for d in diffs)}, ties={diffs.count(0)}, '
+                                     f'losses={sum(d < 0 for d in diffs)}.')
         if len(lines) == 4:
             lines.append('Not yet answerable: matched BC/DPO and prompted reports with three complete passes are missing.')
         (root / 'LEARNED_COMPARISON.md').write_text('\n'.join(lines) + '\n')
