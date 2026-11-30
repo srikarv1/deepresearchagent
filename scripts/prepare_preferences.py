@@ -17,7 +17,7 @@ from pathlib import Path
 from clean_results import GYM_CRITERIA
 
 
-def training_rows(record):
+def training_rows(record, *, quality_and_tokens=False):
     messages = record['messages']
     if [m['role'] for m in messages] != ['system', 'user']:
         raise ValueError('Expected system and user checkpoint messages')
@@ -42,14 +42,37 @@ def training_rows(record):
             raise ValueError('Require matching pass counts and complete DRG rubric scores')
         score = statistics.mean(statistics.mean(r.values()) for r in ratings)
         support = statistics.mean(r['Support'] for r in ratings)
-        ranked.append((score, support, c['completion']))
-    ranked.sort(reverse=True)
-    if len({action for _, _, action in ranked}) != len(ranked):
+        paid = None
+        if quality_and_tokens:
+            usage = [c.get(k) for k in ('paid_research_input_tokens', 'paid_research_output_tokens')]
+            if any(type(n) is not int or n < 0 for n in usage):
+                raise ValueError('Require measured paid research input and output tokens per rollout')
+            paid = sum(usage)
+        ranked.append((score, support, c['completion'], paid))
+    if len({r[2] for r in ranked}) != len(ranked):
         raise ValueError('Repeated candidate action')
-    if ranked[0][0] == ranked[1][0] or ranked[0][1] < ranked[-1][1]:
-        return None
-    best = [{'role': 'assistant', 'content': ranked[0][2]}]
-    worst = [{'role': 'assistant', 'content': ranked[-1][2]}]
+    ranked.sort(key=lambda r: r[:3], reverse=True)
+    if quality_and_tokens:
+        # Find a strict quality and token win at the same checkpoint. Never infer
+        # paid research usage from retained evidence size or the budget allowance.
+        pairs = [(a, b) for a in ranked for b in ranked
+                 if a[0] > b[0] and a[1] >= b[1] and a[3] < b[3]]
+        if not pairs:
+            return None
+        def priority(pair):
+            a, b = pair
+            return a[0], -a[3], a[0] - b[0], b[3] - a[3]
+        top = max(map(priority, pairs))
+        winners = [p for p in pairs if priority(p) == top]
+        if len(winners) != 1:
+            return None
+        chosen, rejected = winners[0]
+    else:
+        chosen, rejected = ranked[0], ranked[-1]
+        if chosen[0] == ranked[1][0] or chosen[1] < rejected[1]:
+            return None
+    best = [{'role': 'assistant', 'content': chosen[2]}]
+    worst = [{'role': 'assistant', 'content': rejected[2]}]
     return {'messages': messages + best}, {'prompt': messages, 'chosen': best, 'rejected': worst}
 
 
@@ -59,6 +82,8 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--split-file', type=Path, default=Path(__file__).resolve().parents[1] /
                         'data/benchmarks/deep_research_gym/splits.json')
+    parser.add_argument('--quality-and-tokens', action='store_true',
+                        help='Require higher judged Overall and fewer measured paid research tokens')
     args = parser.parse_args()
     split = json.loads(args.split_file.read_text())
     groups = [set(map(str, split[key])) for key in ('train', 'val', 'test')]
@@ -80,7 +105,7 @@ def main():
         if state in seen:
             raise ValueError('Duplicate checkpoint')
         seen.add(state)
-        rows = training_rows(r)
+        rows = training_rows(r, quality_and_tokens=args.quality_and_tokens)
         if rows:
             for name, row in zip(('oai', 'dpo_v2'), rows):
                 files.setdefault(f'{name}_{group}.jsonl', []).append(json.dumps(row))

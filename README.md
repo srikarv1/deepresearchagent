@@ -225,3 +225,21 @@ serving. Supply matching `BC_ADAPTER_MODEL` and `DPO_ADAPTER_MODEL` names to
 the server and runner. For evaluation, select `ROOT`, `QUERIES`, `BUDGETS`,
 `ARMS` and `STOPPERS` explicitly and use a fresh results root for new adapters.
 Set `GR_LEARNED_BUDGET_IN_STATE=1` for policies trained with budget text.
+
+For offline evidence-retention training, install the `teacher` extra and run
+`python scripts/efficient_teacher.py --rollouts ROLLOUT_DIR --output NEW_CORPUS --redundancy N`.
+Use the corroboration requirement from the original teacher protocol. BC learns
+the least estimated evidence tokens needed to cover the verifier-labeled points
+with that level of corroboration. DPO uses comparable KEEP alternatives from
+the same state. Cached support labels are used only to construct training and
+development targets. The four files use the training notebook's corpus layout.
+
+For judged alternative rollouts, pass `--quality-and-tokens` to
+`prepare_preferences.py`. Supply measured `paid_research_input_tokens` and
+`paid_research_output_tokens` per completed candidate under the same accounting
+boundary. This mode requires higher Overall, at least equal Support, and fewer
+total paid research tokens. The budget's weighted spend and report-generation
+cost are separate measures. Use stop-respected evaluation to measure voluntary
+research savings and paired held-out reports to evaluate quality.
+
+Use `PILOT_CORPUS` to select the generated corpus in the notebook. These retention-only checkpoints use the original state format. Leave `GR_LEARNED_BUDGET_IN_STATE` disabled for these adapters.
