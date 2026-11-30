@@ -297,3 +297,9 @@ def test_stale_component_fingerprint_blocks_reuse(study, tmp_path, job):
     assert not study.score_ready(run, 'drg')
     with pytest.raises(ValueError, match='fingerprint'):
         study.load_results('drg').collect(tmp_path)
+
+
+def test_pooled_sd_accounts_for_missing_pass(study):
+    mod = study.load_results('drg')
+    entries = [{'scores': [{'KPR': x} for x in values]} for values in [[0, 2], [5, 5, 5], [1]]]
+    assert mod.judge_sd(entries, 'KPR') == pytest.approx((2 / 3) ** 0.5)
