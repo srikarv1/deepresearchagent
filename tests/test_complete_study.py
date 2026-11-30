@@ -333,3 +333,14 @@ def test_raw_judge_ties_survive_pass_averaging(study, tmp_path):
     write_json(path, summary)
     with pytest.raises(ValueError, match='Overall differs'):
         mod.gym_scores(run)
+
+
+def test_filled_reports_are_a_separate_arm(study, tmp_path, job):
+    run = tmp_path / 'run'
+    report(run)
+    assert study.compatible(run, job)
+    path = run / 'trajectories/170566.json'
+    data = study.read(path)
+    data['final_stats']['writer_context']['fill_mode'] = 'relevance'
+    write_json(path, data)
+    assert not study.compatible(run, job)

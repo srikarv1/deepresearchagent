@@ -37,6 +37,9 @@
 #   JOBS                     parallel arm processes (default 6)
 #   ROOT                     default runs/clean_<bench>
 #   SKIP_LEARNED=1           drop bc/dpo if the vLLM server is not reachable
+#   FINAL_FILL=relevance     fill each policy's unused evidence allowance with the most relevant pages it
+#                            retrieved but did not keep (default off; needs a fork with GR_FINAL_FILL).
+#                            Default ROOT becomes runs/clean_<bench>_fill. Run the baselines with it too.
 #   DRYRUN=1                 print the runs it would start, spend nothing
 #   CONTEXT_BUDGET           tokens of evidence a pruning method may keep (default 50000, the config's value)
 # Credentials as in scripts/sol_budget.sh (Sol; DEEPRESEARCHGYM_API_KEY for drg,
@@ -64,7 +67,7 @@ adapter_model() {
     dpo) echo "$DPO_ADAPTER_MODEL" ;;
   esac
 }
-ROOT=${ROOT:-runs/clean_$BENCH}
+ROOT=${ROOT:-runs/clean_$BENCH${FINAL_FILL:+_fill}}   # filled runs get their own root: resume skips by file name
 BUDGETS=${BUDGETS:-"100000 150000 200000"}
 ARMS=${ARMS:-"none extractive prompted prompted_scores bc dpo"}
 JOBS=${JOBS:-6}
@@ -96,6 +99,11 @@ preflight() {
   grep -q NO_WORD_CAP "$fork/gpt_researcher/skills/deep_research.py" 2>/dev/null \
     && grep -q GR_RESEARCH_BUDGET "$fork/gpt_researcher/skills/deep_research.py" \
     || { log "FAIL fork lacks GR_RESEARCH_BUDGET / uncapped writer: git -C $fork switch aadya/drb-azure-flex && git -C $fork pull"; fail=1; }
+  if [ -n "${FINAL_FILL:-}" ]; then
+    [ "$FINAL_FILL" = relevance ] || { log "FAIL FINAL_FILL must be relevance or unset, got '$FINAL_FILL'"; fail=1; }
+    grep -q GR_FINAL_FILL "$fork/gpt_researcher/skills/deep_research.py" 2>/dev/null \
+      || { log "FAIL fork has no GR_FINAL_FILL: the setting would be ignored"; fail=1; }
+  fi
   [ -n "${OPENAI_API_KEY:-}" ] || { log "FAIL no Sol key"; fail=1; }
   if [ "$BENCH" = drg ]; then
     [ -n "${DEEPRESEARCHGYM_API_KEY:-}" ] || { log "FAIL no DEEPRESEARCHGYM_API_KEY"; fail=1; }
@@ -167,7 +175,9 @@ run_arm() {
     # The agent config sets a 1,500-word per-page cut; the environment wins, so turn it off here.
     --env "GR_FINAL_ITEM_MAX_WORDS=0"
     # How much evidence a pruning method may keep (no pruning keeps everything).
-    --env "GR_CONTEXT_BUDGET_TOKENS=${CONTEXT_BUDGET:-50000}")
+    --env "GR_CONTEXT_BUDGET_TOKENS=${CONTEXT_BUDGET:-50000}"
+    # Always set, so a value left in the shell or .env cannot change a run.
+    --env "GR_FINAL_FILL=${FINAL_FILL:-}")
   # Thresholds of the scored prompted orchestrator, from the tune stage.
   if [ "$arm" = prompted_scores ] && [ -f "$ROOT/thresholds.env" ]; then
     while IFS= read -r kv; do [ -n "$kv" ] && extra+=(--env "$kv"); done < "$ROOT/thresholds.env"

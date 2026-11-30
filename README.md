@@ -226,13 +226,18 @@ the server and runner. For evaluation, select `ROOT`, `QUERIES`, `BUDGETS`,
 `ARMS` and `STOPPERS` explicitly and use a fresh results root for new adapters.
 Set `GR_LEARNED_BUDGET_IN_STATE=1` for policies trained with budget text.
 
-For offline evidence-retention training, install the `teacher` extra and run
-`python scripts/efficient_teacher.py --rollouts ROLLOUT_DIR --output NEW_CORPUS --redundancy N`.
-Use the corroboration requirement from the original teacher protocol. BC learns
-the least estimated evidence tokens needed to cover the verifier-labeled points
-with that level of corroboration. DPO uses comparable KEEP alternatives from
-the same state. Cached support labels are used only to construct training and
-development targets. The four files use the training notebook's corpus layout.
+For offline evidence-retention training, run
+`python scripts/efficient_teacher.py --rollouts ROLLOUT_DIR --output NEW_CORPUS`.
+The default `coverage` target keeps supporting pages while they fit the context
+budget in the prompt. Each extra page for a key point counts less than the last.
+DPO prefers the selection with more support among alternatives from the same
+state that fit the same budget. It never prefers one for using fewer tokens.
+`--objective minimum --redundancy N` (needs the `teacher` extra) rebuilds the
+fewest-token target for ablations. Training rollouts link fewer corroborating
+pages to lower key-point recall, so it isn't recommended for new adapters.
+Neither target changes ALLOC or DECISION, so neither teaches when to stop.
+Cached support labels are used only to build training and development targets.
+The four files use the training notebook's corpus layout.
 
 For judged alternative rollouts, pass `--quality-and-tokens` to
 `prepare_preferences.py`. Supply measured `paid_research_input_tokens` and

@@ -147,6 +147,8 @@ def compatible(run, job):
         return False
     if wc.get('writer_max_input_tokens') != 250000 or wc.get('hard_cap_trimmed') or wc.get('word_cap') is not None:
         return False
+    if wc.get('fill_mode'):  # GR_FINAL_FILL runs are a separate arm
+        return False
     if orch.get('GR_ORCH_SEED') != '0':
         return False
     model_names = set(fs.get('tokens_by_model', {}))
@@ -564,7 +566,8 @@ def offline_reports(source, output, proposed):
                     if len(diffs) >= 3:
                         lo, hi = mod.boot(diffs)
                         lines.append(f'- {mode} {budget}K, {arm} minus {comparator}, {metric}: '
-                                     f'{st.mean(diffs):+.2f} [{lo:+.2f}, {hi:+.2f}], n={len(diffs)}, '
+                                     f'{st.mean(diffs):+.{mod.nd(metric) + 1}f} '
+                                     f'[{lo:+.{mod.nd(metric) + 1}f}, {hi:+.{mod.nd(metric) + 1}f}], n={len(diffs)}, '
                                      f'wins={sum(d > 0 for d in diffs)}, ties={diffs.count(0)}, '
                                      f'losses={sum(d < 0 for d in diffs)}.')
         if len(lines) == 4:

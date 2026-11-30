@@ -57,3 +57,36 @@ def test_minimum_cover_preserves_corroboration(monkeypatch):
     pages = {'a': {1, 2}, 'b': {1, 2}, 'c': {1}, 'd': {2}}
     assert minimum_cover(pages, {'a': 4, 'b': 4, 'c': 3, 'd': 3}, {'a', 'c', 'd'}, 2) == {'a', 'b'}
     assert minimum_cover({'a': set(), 'b': set()}, {'a': 4, 'b': 2}, {'a'}, 1) == {'a'}
+
+
+def _teacher(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
+    import efficient_teacher
+    return efficient_teacher
+
+
+def test_coverage_target_keeps_corroboration_that_minimum_cover_drops(monkeypatch):
+    teacher = _teacher(monkeypatch)
+    pages = {'a': {1}, 'b': {1}, 'c': {1}, 'useless': set()}
+    costs = {'a': 10, 'b': 10, 'c': 10, 'useless': 1}
+    assert teacher.budgeted_coverage(pages, costs, {'a'}, 100) == {'a', 'b', 'c'}
+    assert teacher.budgeted_coverage(pages, costs, {'a'}, 20) != {'a', 'b', 'c'}
+
+
+def test_coverage_target_prefers_uncovered_points_and_respects_the_budget(monkeypatch):
+    teacher = _teacher(monkeypatch)
+    pages = {'a': {1}, 'b': {1}, 'c': {2}}
+    costs = {'a': 10, 'b': 10, 'c': 10}
+    keep = teacher.budgeted_coverage(pages, costs, set(), 20)
+    assert 'c' in keep and len(keep) == 2
+    # A cheap page must not block a single page worth more.
+    assert teacher.budgeted_coverage({'x': {1}, 'y': {1, 2, 3}}, {'x': 1, 'y': 10}, set(), 10) == {'y'}
+
+
+def test_coverage_target_falls_back_and_reads_the_budget_from_the_prompt(monkeypatch):
+    import pytest
+    teacher = _teacher(monkeypatch)
+    assert teacher.budgeted_coverage({'a': set()}, {'a': 1}, {'a'}, 10) == {'a'}
+    assert teacher.context_budget('Round 1 | depth 1 | tokens used 5 | context budget 50000 | open branches 2') == 50000
+    with pytest.raises(ValueError):
+        teacher.context_budget('Round 1 | depth 1 | tokens used 5 | context budget none | open branches 2')

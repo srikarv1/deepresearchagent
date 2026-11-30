@@ -404,8 +404,8 @@ def full_markdown(results: dict) -> str:
             for metric in B['delta']:
                 ci = r.get(f'd{metric}_ci')
                 if ci:
-                    deltas.append([ARM_NAME[arm], metric, number(r.get(f'd{metric}')),
-                                   f"[{ci[0]:+.2f}, {ci[1]:+.2f}]"])
+                    deltas.append([ARM_NAME[arm], metric, f"{r[f'd{metric}']:+.{nd(metric) + 1}f}",
+                                   f"[{ci[0]:+.{nd(metric) + 1}f}, {ci[1]:+.{nd(metric) + 1}f}]"])
         lines += grid(['Method', *[B['labels'].get(m, m) for m in B['metrics']],
                        'Scored/reports', '3-pass reports'], quality)
         lines += [f"### {setting}: tokens and timing", "",
