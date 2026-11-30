@@ -1,0 +1,92 @@
+"""Build BC and DPO inputs from judged 200K training/development checkpoints.
+
+One JSONL input row per checkpoint: query_id, messages (system and serialized
+user state), round_id, and candidates. Each candidate has completion,
+writer_allowance (tokens), writer_input_tokens, and judge_ratings (one dict of
+the six DRG quality ratings per judge pass). Use reports produced under the
+same frozen writer and evaluation settings. Existing reports from different
+states are not candidate pairs. Run with INPUT.jsonl NEW_OUTPUT_DIRECTORY.
+"""
+import argparse
+import hashlib
+import json
+import re
+import statistics
+from pathlib import Path
+
+from clean_results import GYM_CRITERIA
+
+
+def training_rows(record):
+    messages = record['messages']
+    if [m['role'] for m in messages] != ['system', 'user']:
+        raise ValueError('Expected system and user checkpoint messages')
+    prompt = messages[1]['content']
+    budget = re.search(r'^Research budget 200000 \| spent (\d+) \| remaining (\d+)$', prompt, re.M)
+    if not budget or int(budget[1]) >= 200000 or int(budget[1]) + int(budget[2]) != 200000:
+        raise ValueError('Expected recorded 200K checkpoint spend and positive remaining budget')
+    round_match = re.search(r'^Round (\d+) \|', prompt, re.M)
+    if not round_match or int(round_match[1]) != record['round_id']:
+        raise ValueError('Checkpoint round mismatch')
+    candidates = record['candidates']
+    if len(candidates) < 2 or len({c['writer_allowance'] for c in candidates}) != 1:
+        raise ValueError('Need competing actions under the same writer allowance')
+    ranked = []
+    for c in candidates:
+        if not 0 < c['writer_input_tokens'] <= c['writer_allowance']:
+            raise ValueError('Writer input outside allowance')
+        ratings = c['judge_ratings']
+        if len(ratings) != 3 or any(set(r) != set(GYM_CRITERIA) or
+                                    any(not 0 <= x <= 10 for x in r.values()) for r in ratings):
+            raise ValueError('Require three complete DRG rubric scores')
+        score = statistics.mean(statistics.mean(r.values()) for r in ratings)
+        support = statistics.mean(r['Support'] for r in ratings)
+        ranked.append((score, support, c['completion']))
+    ranked.sort(reverse=True)
+    if len({action for _, _, action in ranked}) != len(ranked):
+        raise ValueError('Repeated candidate action')
+    if ranked[0][0] == ranked[1][0] or ranked[0][1] < ranked[-1][1]:
+        return None
+    best = [{'role': 'assistant', 'content': ranked[0][2]}]
+    worst = [{'role': 'assistant', 'content': ranked[-1][2]}]
+    return {'messages': messages + best}, {'prompt': messages, 'chosen': best, 'rejected': worst}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('input', type=Path)
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    split = json.loads((root / 'data/benchmarks/deep_research_gym/splits.json').read_text())
+    sets = {str(q): s for s, key in [('train', 'train'), ('dev', 'val')] for q in split[key]}
+    # The pilot predates the split and is separately reserved by the clean runner.
+    from complete_study import PILOT
+    for q in PILOT['drg']:
+        sets.pop(str(q), None)
+    files = {}
+    seen = set()
+    for line in args.input.read_text().splitlines():
+        r = json.loads(line)
+        group = sets.get(str(r['query_id']))
+        if not group:
+            raise ValueError('Unapproved or evaluation query')
+        state = hashlib.sha256(json.dumps(r['messages'], sort_keys=True).encode()).digest()
+        if state in seen:
+            raise ValueError('Duplicate checkpoint')
+        seen.add(state)
+        rows = training_rows(r)
+        if rows:
+            for name, row in zip(('oai', 'dpo_v2'), rows):
+                copies = 2 if group == 'train' and name == 'oai' and r['round_id'] >= 2 else 1
+                files.setdefault(f'{name}_{group}.jsonl', []).extend([json.dumps(row)] * copies)
+    if len(files) != 4:
+        raise ValueError('Need eligible train and dev examples before exporting')
+    args.output.mkdir(parents=True, exist_ok=False)
+    for name, lines in files.items():
+        (args.output / name).write_text('\n'.join(lines) + '\n')
+        print(name, len(lines))
+
+
+if __name__ == '__main__':
+    main()

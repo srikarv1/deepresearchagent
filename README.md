@@ -207,3 +207,25 @@ queries after reserving three Bench questions for calibration.
 
 Preflight checks both GPU adapters, credentials, Tavily balance, the patched
 DRB judge and any existing DRB watcher before paid execution.
+
+### 200K learned-policy candidate
+
+Use `scripts/prepare_200k_preferences.py INPUT.jsonl NEW_DIR` on independently
+judged candidate actions from training and validation queries. Each state must
+record its actual weighted research spend. The input format is in the script.
+Use the same checkpoint, writer, evidence allowance, report-length target and
+judge configuration for all candidate actions. Choose by mean six-criterion
+Overall over three passes, dropping ambiguous top ties and pairs where the
+winning report has lower Support than the rejected report. BC training gives
+rounds two and later double weight. Validation keeps each checkpoint once.
+
+Place the four outputs in the training notebook's `data/gym_teacher_200k`
+directory on Drive. Set `STUDY_200K=1` in the notebook environment for training
+and serving, and in the shell running `scripts/clean_run.sh` for evaluation.
+This uses distinct adapter names, shows the learned policy remaining budget,
+and runs the 200K matched-allowance condition on the designated test split.
+Reuse the calibrated DRG prompted-score thresholds. For each learned policy,
+report paired Overall differences against each prompted baseline, both 95%
+query-bootstrap intervals, and the count of queries beating both. Define a
+consistent win in advance as two intervals above zero and a strict majority
+of per-query wins against both. Report actual spend alongside quality.
