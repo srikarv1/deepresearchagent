@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -41,6 +42,25 @@ def prepare(raw, stats, count):
     return context, selected
 
 
+def lost_search_sources(raw):
+    """Trace retrieval provenance. Different searches can support the same fact."""
+    decisions = [step['decision'] for step in raw['rounds']]
+    ever = set().union(*(d['kept_item_ids'] for d in decisions))
+    final = set(decisions[-1]['kept_item_ids'])
+    evidence = raw['evidence']
+    represented = {evidence[k]['source_subquery'] for k in final}
+    note_sources = set(re.findall(r'\[Source:\s*([^\]]+)\]', raw['final_context']))
+    missing = {}
+    for key in sorted(ever - final):
+        item = evidence[key]
+        search = item['source_subquery']
+        if search not in represented:
+            group = missing.setdefault(search, {'previously_kept': [], 'source_in_notes': False})
+            group['previously_kept'].append(key)
+            group['source_in_notes'] |= item['source_url'] in note_sources
+    return missing
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trace', type=Path)
@@ -55,7 +75,7 @@ def main():
     traj = json.loads((run / 'trajectories' / args.trace.name).read_text())
     stats = traj['final_stats']
     context, ids = prepare(raw, stats, args.restore)
-    manifest = dict(query=q, source_context_sha256=digest(raw['final_context']),
+    manifest = dict(query=q, lost_search_sources=lost_search_sources(raw), source_context_sha256=digest(raw['final_context']),
                     context_sha256=digest(context), added_ids=ids,
                     control_report_sha256=digest(traj['report']['article']))
     if args.write_to:
@@ -79,10 +99,18 @@ def main():
         os.environ.update(env)
         sys.path.insert(0, env['ADR_GR_DIR'])
         from gpt_researcher import GPTResearcher
+        from gpt_researcher.utils.token_tracker import TokenTracker
         args.write_to.mkdir(parents=True, exist_ok=False)
         writer = GPTResearcher(query=raw['query'], report_type='deep', verbose=False)
         writer.context = context
+        before_in = TokenTracker.total_input_tokens
+        before_out = TokenTracker.total_output_tokens
         report = asyncio.run(writer.write_report())
+        if not isinstance(report, str) or not report.strip():
+            raise RuntimeError('Writer returned an empty report')
+        manifest.update(writer_input_tokens=TokenTracker.total_input_tokens - before_in,
+                        writer_output_tokens=TokenTracker.total_output_tokens - before_out,
+                        writer_model=calls[0]['model'], restored_items=len(ids))
         manifest['report_sha256'] = digest(report)
         (args.write_to / 'report.md').write_text(report)
         (args.write_to / 'manifest.json').write_text(json.dumps(manifest, indent=2))

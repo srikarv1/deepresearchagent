@@ -483,6 +483,7 @@ def judge(job, root, config, env, drb_worker, timeout):
             task_config = yaml.safe_load(config.read_text())
             settings = task_config.setdefault('eval', {}).setdefault(OFFICIAL[job['bench']], {})
             if job['bench'] == 'drg':
+                load_results('drg').validate_gym_report(dest, block)
                 quality = block.get('quality') or {}
                 criteria = quality.get('per_criterion') or {}
                 quality_ok = bool(quality.get('n')) and isinstance(quality.get('average_normalized_score'), (int, float)) and all(

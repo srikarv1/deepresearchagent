@@ -8,6 +8,7 @@ cluster paths and accept different CLI flags than this harness needs.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -107,6 +108,12 @@ def run_deep_research_gym(
         for block in (result["quality"], result["kpr"], result["citation"])
         if isinstance(block, dict) and block.get("n")
     ]
+    report_hashes = {
+        str(t.query.id): hashlib.sha256((export_dir / f"{t.query.id}.a").read_bytes()).hexdigest()
+        for t in trajectories
+    }
+    for block in ran:
+        block["report_sha256"] = report_hashes
     result["official"] = bool(ran)
     if not result["official"]:
         result["reason"] = "No Gym metric produced scores; see the per-metric log fields"

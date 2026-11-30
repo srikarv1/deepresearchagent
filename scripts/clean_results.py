@@ -16,6 +16,7 @@ for paid research, orchestration and writing.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import csv
 import json
 import random
@@ -41,11 +42,37 @@ def traj(run: Path) -> dict | None:
         return None
 
 
+def validate_gym_report(run, block):
+    """Validate scored components against the export and saved trajectory."""
+    qid = run.name.split("-s")[0]
+    components = [(name, block[name]) for name in ("quality", "kpr", "citation")
+                  if (block.get(name) or {}).get("n")]
+    if not components:
+        return
+    report = (traj(run) or {}).get("report")
+    article = report.get("article") if isinstance(report, dict) else report
+    export = run / "exports/deep_research_gym/gpt_researcher" / f"{qid}.a"
+    if not isinstance(article, str) or not export.is_file():
+        raise ValueError(f"Missing scored report or export: {run}")
+    data = export.read_bytes()
+    if data.decode().strip() != article.strip():
+        raise ValueError(f"Report differs from judge export: {run}")
+    fingerprint = hashlib.sha256(data).hexdigest()
+    for name, component in components:
+        hashes = component.get("report_sha256")
+        if hashes is not None and hashes != {qid: fingerprint}:
+            raise ValueError(f"Stale {name} judge fingerprint: {run}")
+        scores = component.get("per_query_normalized" if name == "quality" else "per_query")
+        if scores is not None and set(scores) != {qid}:
+            raise ValueError(f"Unexpected {name} judge query: {run}")
+
+
 def gym_scores(run: Path) -> dict | None:
     try:
         g = json.loads((run / "metrics" / "summary.json").read_text())["official"]["deep_research_gym"]
     except Exception:
         return None
+    validate_gym_report(run, g)
     q, k, c = g.get("quality") or {}, g.get("kpr") or {}, g.get("citation") or {}
     if not (q.get("n") and k.get("n") and c.get("n")):
         return None
@@ -166,7 +193,13 @@ def collect(root: Path) -> dict:
                 if not trajectory.get("report") or trajectory.get("error"):
                     continue  # killed or unfinished run: no report, no scores, no costs
                 passes = [run] + [root / f"{d.name}_pass{k}" / arm / run.name for k in (2, 3)]
-                scores = [s for s in (B["scores"](p) for p in passes if p.is_dir()) if s]
+                scores = []
+                for folder in passes:
+                    score = B["scores"](folder) if folder.is_dir() else None
+                    if score:
+                        if (traj(folder) or {}).get("report") != trajectory["report"]:
+                            raise ValueError(f"Judge pass differs from original report: {folder}")
+                        scores.append(score)
                 out.setdefault(key, {}).setdefault(arm, {})[qid] = {"scores": scores, "facts": run_facts(run, arm)}
     return out
 
