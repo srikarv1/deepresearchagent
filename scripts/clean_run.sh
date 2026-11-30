@@ -161,7 +161,9 @@ run_arm() {
   local out=$1 arm=$2 budget=$3 force=$4 ids=$5 policy=$2
   local extra=(--env "GR_RESEARCH_BUDGET=$budget" --env "GR_BUDGET_OUTPUT_WEIGHT=5"
     --env "GR_BUDGET_FORCE_FULL=$force" --env "GR_REPORT_WORDS=3000" --env "GR_REPORT_REWRITE=0"
-    --env "GR_MAX_CONTEXT_WORDS=0" --env "GR_WRITER_MAX_INPUT_TOKENS=$WRITER_MAX_INPUT_TOKENS"
+    # MAX_CONTEXT_WORDS (default 0 = nothing cut): DRB caps no pruning / prompted_scores at
+    # 130000 words so they cut to the top-ranked evidence instead of overflowing the writer.
+    --env "GR_MAX_CONTEXT_WORDS=${MAX_CONTEXT_WORDS:-0}" --env "GR_WRITER_MAX_INPUT_TOKENS=$WRITER_MAX_INPUT_TOKENS"
     # The agent config sets a 1,500-word per-page cut; the environment wins, so turn it off here.
     --env "GR_FINAL_ITEM_MAX_WORDS=0"
     # How much evidence a pruning method may keep (no pruning keeps everything).
