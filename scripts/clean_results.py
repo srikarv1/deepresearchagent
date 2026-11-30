@@ -222,8 +222,14 @@ def per_report(entry, metric):
 
 def judge_sd(entries, metric):
     samples = ([s[metric] for s in e["scores"] if metric in s] for e in entries)
-    sds = [st.stdev(values) for values in samples if len(values) >= 2]
-    return (sum(x * x for x in sds) / len(sds)) ** 0.5 if sds else None
+    residual_ss = 0.0
+    degrees_of_freedom = 0
+    for values in samples:
+        if len(values) >= 2:
+            df = len(values) - 1
+            residual_ss += df * st.variance(values)
+            degrees_of_freedom += df
+    return (residual_ss / degrees_of_freedom) ** 0.5 if degrees_of_freedom else None
 
 
 # ----------------------------------------------------------------- check
