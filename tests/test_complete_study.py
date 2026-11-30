@@ -35,6 +35,9 @@ def report(run, q='170566', budget=100000, arm='none'):
 
 
 def scores(run):
+    export = run / 'exports/deep_research_gym/gpt_researcher' / (run.name.split('-s')[0] + '.a')
+    export.parent.mkdir(parents=True, exist_ok=True)
+    export.write_text('the same completed report\n')
     write_json(run / 'metrics/summary.json', {'official': {'deep_research_gym': {
         'quality': {'n': 1, 'average_normalized_score': 62,
                     'per_criterion': {k: {'average_rating': 6} for k in ('Clarity', 'Breadth', 'Depth', 'Support')}},
@@ -257,7 +260,7 @@ def test_reporting_contains_every_metric_and_full_token_split(study, tmp_path):
     target = tmp_path / 'reports'
     mod.table(tmp_path, target)
     md, tex = (target / 'RESULTS.md').read_text(), (target / 'results.tex').read_text()
-    assert all(metric in md and metric in tex for metric in ('Clarity', 'Breadth', 'Depth', 'Support', 'KPR', 'Citation'))
+    assert all(metric in md and metric in tex for metric in ('Clarity', 'Breadth', 'Depth', 'Support', 'Balance', 'Insightfulness', 'KPR', 'Citation'))
     assert all(label in md for label in ('Research in', 'Research out', 'Orch in', 'Orch out', 'Writer in', 'Writer out'))
     assert 'every method spends the full' not in tex
     assert 'Matched allowance' in tex and 'assumed rates' in tex and '250K input guard' in tex
@@ -282,3 +285,15 @@ def test_learned_comparison_pairs_both_prompted_baselines(study, tmp_path):
     for arm, direct, scored in [('bc', '+2.00', '-1.00'), ('dpo', '+1.00', '-2.00')]:
         assert f'{arm} minus prompted, Overall: {direct} [{direct}, {direct}], n=4' in comparison
         assert f'{arm} minus prompted_scores, Overall: {scored} [{scored}, {scored}], n=3' in comparison
+
+def test_stale_component_fingerprint_blocks_reuse(study, tmp_path, job):
+    run = study.run_path(tmp_path, job)
+    report(run)
+    scores(run)
+    path = run / 'metrics/summary.json'
+    data = study.read(path)
+    data['official']['deep_research_gym']['quality']['report_sha256'] = {job['q']: 'different'}
+    write_json(path, data)
+    assert not study.score_ready(run, 'drg')
+    with pytest.raises(ValueError, match='fingerprint'):
+        study.load_results('drg').collect(tmp_path)

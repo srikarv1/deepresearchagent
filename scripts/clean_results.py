@@ -16,6 +16,7 @@ for paid research, orchestration and writing.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import csv
 import json
 import random
@@ -25,7 +26,8 @@ import sys
 from pathlib import Path
 
 PRICE_IN, PRICE_OUT = 1.0, 5.0  # Assumed dollars per million generation tokens.
-METRICS = ("Overall", "KPR", "KPC", "Citation", "Clarity", "Breadth", "Depth", "Support")
+GYM_CRITERIA = ("Clarity", "Breadth", "Depth", "Support", "Balance", "Insightfulness")
+METRICS = ("Overall", "KPR", "KPC", "Citation", *GYM_CRITERIA)
 ARM_ORDER = ("none", "extractive", "prompted", "prompted_scores", "bc", "dpo")
 ARM_NAME = {"none": "No pruning", "extractive": "Extractive", "prompted": "Prompted",
             "prompted_scores": "Prompted (scores)", "bc": "PILOT (BC)", "dpo": "PILOT (DPO)"}
@@ -40,16 +42,42 @@ def traj(run: Path) -> dict | None:
         return None
 
 
+def validate_gym_report(run, block):
+    """Validate scored components against the export and saved trajectory."""
+    qid = run.name.split("-s")[0]
+    components = [(name, block[name]) for name in ("quality", "kpr", "citation")
+                  if (block.get(name) or {}).get("n")]
+    if not components:
+        return
+    report = (traj(run) or {}).get("report")
+    article = report.get("article") if isinstance(report, dict) else report
+    export = run / "exports/deep_research_gym/gpt_researcher" / f"{qid}.a"
+    if not isinstance(article, str) or not export.is_file():
+        raise ValueError(f"Missing scored report or export: {run}")
+    data = export.read_bytes()
+    if data.decode().strip() != article.strip():
+        raise ValueError(f"Report differs from judge export: {run}")
+    fingerprint = hashlib.sha256(data).hexdigest()
+    for name, component in components:
+        hashes = component.get("report_sha256")
+        if hashes is not None and hashes != {qid: fingerprint}:
+            raise ValueError(f"Stale {name} judge fingerprint: {run}")
+        scores = component.get("per_query_normalized" if name == "quality" else "per_query")
+        if scores is not None and set(scores) != {qid}:
+            raise ValueError(f"Unexpected {name} judge query: {run}")
+
+
 def gym_scores(run: Path) -> dict | None:
     try:
         g = json.loads((run / "metrics" / "summary.json").read_text())["official"]["deep_research_gym"]
     except Exception:
         return None
+    validate_gym_report(run, g)
     q, k, c = g.get("quality") or {}, g.get("kpr") or {}, g.get("citation") or {}
     if not (q.get("n") and k.get("n") and c.get("n")):
         return None
     crit = q.get("per_criterion") or {}
-    row = {m: float(crit[m]["average_rating"]) for m in ("Clarity", "Breadth", "Depth", "Support") if m in crit}
+    row = {m: float(crit[m]["average_rating"]) for m in GYM_CRITERIA if m in crit}
     row.update(Overall=float(q["average_normalized_score"]), KPR=float(k["average_support_rate"]),
                KPC=float(k.get("average_contradicted_rate") or 0.0), Citation=float(c["average_citation_score"]))
     return row
@@ -165,7 +193,13 @@ def collect(root: Path) -> dict:
                 if not trajectory.get("report") or trajectory.get("error"):
                     continue  # killed or unfinished run: no report, no scores, no costs
                 passes = [run] + [root / f"{d.name}_pass{k}" / arm / run.name for k in (2, 3)]
-                scores = [s for s in (B["scores"](p) for p in passes if p.is_dir()) if s]
+                scores = []
+                for folder in passes:
+                    score = B["scores"](folder) if folder.is_dir() else None
+                    if score:
+                        if (traj(folder) or {}).get("report") != trajectory["report"]:
+                            raise ValueError(f"Judge pass differs from original report: {folder}")
+                        scores.append(score)
                 out.setdefault(key, {}).setdefault(arm, {})[qid] = {"scores": scores, "facts": run_facts(run, arm)}
     return out
 
@@ -187,7 +221,8 @@ def per_report(entry, metric):
 
 
 def judge_sd(entries, metric):
-    sds = [st.stdev([s[metric] for s in e["scores"]]) for e in entries if len(e["scores"]) >= 2]
+    samples = ([s[metric] for s in e["scores"] if metric in s] for e in entries)
+    sds = [st.stdev(values) for values in samples if len(values) >= 2]
     return (sum(x * x for x in sds) / len(sds)) ** 0.5 if sds else None
 
 

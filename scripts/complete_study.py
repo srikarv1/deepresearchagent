@@ -80,7 +80,9 @@ def score_ready(run, bench):
         score = mod.B['scores'](run)
     except (KeyError, TypeError, ValueError):
         return False
-    if score is None or not all(k in score and math.isfinite(score[k]) for k in mod.B['metrics']):
+    # Older completed Gym exports omit two breakdown columns but have official Overall.
+    required = [k for k in mod.B['metrics'] if k not in ('Balance', 'Insightfulness')]
+    if score is None or not all(k in score and math.isfinite(score[k]) for k in required):
         return False
     if bench == 'drg':
         q = run.name.split('-s')[0]
@@ -481,6 +483,7 @@ def judge(job, root, config, env, drb_worker, timeout):
             task_config = yaml.safe_load(config.read_text())
             settings = task_config.setdefault('eval', {}).setdefault(OFFICIAL[job['bench']], {})
             if job['bench'] == 'drg':
+                load_results('drg').validate_gym_report(dest, block)
                 quality = block.get('quality') or {}
                 criteria = quality.get('per_criterion') or {}
                 quality_ok = bool(quality.get('n')) and isinstance(quality.get('average_normalized_score'), (int, float)) and all(
