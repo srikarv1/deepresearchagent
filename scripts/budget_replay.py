@@ -229,22 +229,31 @@ def context_for(run: dict, retained: list[Item], learnings: list[str], max_words
     return ctx
 
 
-def choose_steps(research: list[int], kept: list[int], budget: int, fixed: int, report: int) -> dict:
+def choose_steps(research: list[int], kept: list[int], budget: int, fixed: int, report: int,
+                 available: list[int] | None = None) -> dict:
     """The ``--rule fill`` cut from per-step numbers (index k = after k+1 sub-queries):
     ``research[k]`` research tokens so far, ``kept[k]`` tokens of the method's own
-    untrimmed writer context. Returns the number of sub-queries, whether the last
+    untrimmed writer context, ``available[k]`` (optional) that plus the tokens of
+    the evidence it dropped. Returns the number of sub-queries, whether the last
     one ran past the stop, and the room left for the writer context (<= 0:
-    nothing fits)."""
+    nothing fits).
+
+    Run past is skipped only when it would leave the writer less context than it
+    had before the step and staying can still reach the budget by filling with
+    dropped evidence; otherwise the run would end short of the budget."""
     n = 0
     for k in range(len(research)):  # 1. the live stopping rule
         if research[k] + fixed + kept[k] + report > budget:
             break
         n = k + 1
     ran_past = False
-    if n < len(research):  # 2. run past, unless it would shrink the writer context
+    if n < len(research):  # 2. run past, unless filling can reach the budget without shrinking the writer
         room_next = budget - research[n] - fixed - report
         before = kept[n - 1] if n else 0
-        if room_next > 0 and room_next >= before:
+        room_here = budget - research[n - 1] - fixed - report if n else 0
+        # Without ``available``, assume staying can be filled (never starve the writer).
+        can_fill_here = bool(n) and (available is None or available[n - 1] >= room_here)
+        if room_next > 0 and (room_next >= before or not can_fill_here):
             n, ran_past = n + 1, True
     n = max(n, 1) if research else 0
     room = budget - research[n - 1] - fixed - report if n else budget - fixed - report
@@ -270,6 +279,23 @@ def dropped_items(run: dict, n_units: int, retained: list[Item], order: list[set
     return sorted(out, key=lambda it: (-_cos(q, run.get("all_vec", {}).get(it.item_id)), pos.get(it.item_id, 0)))
 
 
+def trim_to_fit(run: dict, retained: list[Item], learnings: list[str], room: int,
+                start_words: int) -> tuple[list[str], int]:
+    """The largest writer context, rebuilt under a word cap so it keeps the
+    method's ranking, whose tokens fit in ``room`` (binary search on the cap)."""
+    dr = _dr()
+    lo, hi, best = 0, max(0, start_words), ([], 0)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        ctx = context_for(run, retained, learnings, mid)
+        t = dr._count_tokens(dr._context_text(ctx))
+        if t <= room:
+            best, lo = (ctx, t), mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
 def plan_cut_fill(run: dict, budget: int, report_tokens: int) -> dict:
     """``--rule fill``: stop, run past, fill (see the module docstring), so the
     run ends at the budget whenever the saved research and evidence allow it."""
@@ -284,7 +310,27 @@ def plan_cut_fill(run: dict, budget: int, report_tokens: int) -> dict:
         ctx = context_for(run, retained, learnings, words_cap)
         states.append((retained, learnings, order, ctx))
         kept.append(dr._count_tokens(dr._context_text(ctx)))
-    pick = choose_steps(research, kept, budget, fixed, report_tokens)
+    item_tokens: dict[str, int] = {}
+
+    def dropped_tokens(k: int) -> int:
+        retained, _, order, _ = states[k]
+        total = 0
+        for it in dropped_items(run, k + 1, retained, order):
+            if it.item_id not in item_tokens:
+                item_tokens[it.item_id] = dr._count_tokens(dr.DeepResearchSkill._format_item(it.source_url, it.content))
+            total += item_tokens[it.item_id]
+        return total
+
+    # Only the live stop point's dropped evidence matters (choose_steps reads available[stop - 1]).
+    stop = 0
+    for k in range(len(research)):
+        if research[k] + fixed + kept[k] + report_tokens > budget:
+            break
+        stop = k + 1
+    available = list(kept)
+    if stop:
+        available[stop - 1] = kept[stop - 1] + dropped_tokens(stop - 1)
+    pick = choose_steps(research, kept, budget, fixed, report_tokens, available)
     n, room = pick["n"], pick["room"]
     if not n or room <= 0:
         return {}
@@ -292,11 +338,8 @@ def plan_cut_fill(run: dict, budget: int, report_tokens: int) -> dict:
     ctx_tokens, own_tokens = kept[n - 1], kept[n - 1]
     trimmed, filled, n_filled = False, 0, 0
     if ctx_tokens > room:  # trim the method's own context, keeping its ranking
-        trimmed, words = True, words_cap
-        while ctx_tokens > room and words > 0:
-            words = int(words * room / ctx_tokens * 0.97)
-            ctx = context_for(run, retained, learnings, words)
-            ctx_tokens = dr._count_tokens(dr._context_text(ctx))
+        trimmed = True
+        ctx, ctx_tokens = trim_to_fit(run, retained, learnings, room, len(dr._context_text(ctx).split()))
         own_tokens = ctx_tokens
     else:  # fill the rest with the best evidence the method dropped
         ctx = list(ctx)
@@ -351,6 +394,8 @@ def plan_cut(run: dict, budget: int) -> dict:
         words = words_cap
         ctx = context_for(run, retained, learnings, words)
         ctx_tokens = dr._count_tokens(dr._context_text(ctx))
+        if words >= UNCAPPED_WORDS:  # start from the context's real length, not the no-cap value
+            words = len(dr._context_text(ctx).split())
         while ctx_tokens > room and words > 0:
             words = int(words * room / ctx_tokens * 0.97)
             ctx = context_for(run, retained, learnings, words)

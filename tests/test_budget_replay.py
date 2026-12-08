@@ -97,3 +97,16 @@ def test_dropped_items_are_ranked_by_relevance_to_the_question():
     kept = [items["c"]]
     out = br.dropped_items(run, 1, kept, [{"q1"}, {"q2"}])
     assert [it.item_id for it in out] == ["b", "a"]  # c is kept; d was never found
+
+
+def test_choose_steps_runs_past_when_there_is_nothing_to_fill_with():
+    # no pruning: run past shrinks the context (room 15 < 30 before), but staying
+    # would leave 25 of room with no dropped evidence -> run past and trim
+    research = [20, 40, 60]
+    kept = [30, 60, 90]
+    assert br.choose_steps(research, kept, budget=90, fixed=0, report=10, available=[30, 60, 90]) == \
+        {"n": 2, "ran_past": True, "room": 40}
+    # same, but enough dropped evidence to fill the room at the stop -> stay and fill
+    research, kept = [20, 70], [30, 40]
+    pick = br.choose_steps(research, kept, budget=90, fixed=0, report=10, available=[80, 90])
+    assert pick == {"n": 1, "ran_past": False, "room": 60}
