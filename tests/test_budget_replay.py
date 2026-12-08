@@ -110,3 +110,28 @@ def test_choose_steps_runs_past_when_there_is_nothing_to_fill_with():
     research, kept = [20, 70], [30, 40]
     pick = br.choose_steps(research, kept, budget=90, fixed=0, report=10, available=[80, 90])
     assert pick == {"n": 1, "ran_past": False, "room": 60}
+
+
+def test_orchestrator_calls_belong_to_the_step_they_decided_on():
+    calls = [call("deep_research_plan", 100), call("deep_search_query_gen", 5),
+             call("subquery_generation", 10), call("deep_process_results", 20),
+             call("orchestrator", 7),  # checkpoint after step 1
+             call("deep_search_query_gen", 5), call("subquery_generation", 10), call("deep_process_results", 20),
+             call("report_generation", 300)]
+    plan, steps, report, per_round = br.units({"llm_calls": calls})
+    assert steps == [42, 35] and plan == 100 and report == 300
+
+
+def test_prefix_tags_add_up_to_the_steps_units_counts():
+    calls = [call("deep_research_plan", 100), call("deep_search_query_gen", 5),
+             call("subquery_generation", 10), call("deep_process_results", 20), call("orchestrator", 7),
+             call("deep_search_query_gen", 5), call("subquery_generation", 10), call("deep_process_results", 20),
+             call("orchestrator", 3), call("subquery_generation", 9),  # a later, cancelled step
+             call("report_generation", 300)]
+    stats = {"llm_calls": calls}
+    plan, steps, _, _ = br.units(stats)
+    for n in range(1, len(steps) + 1):
+        tags = br.prefix_tags(stats, n)
+        assert sum(v["input"] + v["output"] for v in tags.values()) == plan + sum(steps[:n])
+        assert "report_generation" not in tags
+    assert br.prefix_tags(stats, 1)["orchestrator"]["input"] == 7

@@ -10,7 +10,7 @@
 #   bash scripts/clean_budget_replay.sh plan             # free: where each run is cut, per budget
 #   bash scripts/clean_budget_replay.sh write            # paid: the writer calls
 #   bash scripts/clean_budget_replay.sh judge            # paid: 3 judge passes of every new report
-#   bash scripts/clean_budget_replay.sh table            # tables (median over judge passes)
+#   bash scripts/clean_budget_replay.sh table            # the clean study's table (mean ± SD over judge passes)
 #   BENCH=drb bash scripts/clean_budget_replay.sh write
 #
 # Settings (environment):
@@ -18,7 +18,8 @@
 #   ARMS           default "none extractive prompted prompted_scores bc dpo"
 #   BUDGETS        default "100000 150000" (must be below the source runs' spend)
 #   SOURCE         default runs/clean_<bench>/equal_200k
-#   OUT            output prefix, default runs/clean_<bench>_total  -> runs/clean_<bench>_total100/<arm>/...
+#   OUT            output root, default runs/clean_<bench>_total -> <OUT>/equal_100k/<arm>/..., the
+#                  clean study's layout, so scripts/clean_results.py builds the same table from it
 #   REPORT_TOKENS  tokens reserved for the report, default 7500 (3,000-word reports)
 #   QUERIES        comma-separated query ids (default: every run in SOURCE)
 # Credentials as in scripts/sol_budget.sh (Sol) and scripts/sol_budget_judge.sh (judge).
@@ -68,15 +69,14 @@ case $stage in
     for arm in $ARMS; do echo "== $arm"
       "$py" scripts/budget_replay.py check "$SOURCE/$arm" ${q[@]+"${q[@]}"} | tail -1
       "$py" scripts/budget_replay.py write "$SOURCE/$arm" --budgets $BUDGETS --rule fill \
-        --report-tokens "$REPORT_TOKENS" --out "$OUT" ${q[@]+"${q[@]}"}
+        --report-tokens "$REPORT_TOKENS" --out "$OUT/equal_{k}k" ${q[@]+"${q[@]}"}
     done ;;
   judge)
     for b in $BUDGETS; do for pass in 1 2 3; do
       echo "== budget $b, judge pass $pass"
-      JUDGE_PASS=$pass RUN_ROOT="$OUT$((b / 1000))" bash scripts/sol_budget_judge.sh "$BENCH" $ARMS
+      JUDGE_PASS=$pass RUN_ROOT="$OUT/equal_$((b / 1000))k" bash scripts/sol_budget_judge.sh "$BENCH" $ARMS
     done; done ;;
   table)
-    for b in $BUDGETS; do echo "== total budget $b"
-      "$py" scripts/budget_table.py "$BENCH" --root "$OUT$((b / 1000))"; done ;;
+    "$py" scripts/clean_results.py table "$OUT" --bench "$BENCH" ;;
   *) echo "stage must be check, plan, write, judge or table" >&2; exit 1 ;;
 esac

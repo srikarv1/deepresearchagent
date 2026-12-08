@@ -148,6 +148,10 @@ def units(stats: dict) -> tuple[int, list[int], int, list[int]]:
             report += tok(c)
         elif tag == "deep_research_plan":
             plan += tok(c)
+        elif tag == "orchestrator" and out and not unit:
+            # A checkpoint's orchestrator call decides on the step just finished:
+            # it belongs to that step, not to the next round's first step.
+            out[-1] += tok(c)
         else:
             if tag == "deep_search_query_gen":
                 per_round.append(0)
@@ -159,6 +163,39 @@ def units(stats: dict) -> tuple[int, list[int], int, list[int]]:
                     per_round.append(0)
                 per_round[-1] += 1
     return plan, out, report, [n for n in per_round if n]
+
+
+def prefix_tags(stats: dict, n_units: int) -> dict[str, dict[str, int]]:
+    """Input / output tokens per usage tag of the plan and the first ``n_units``
+    research steps (the calls ``units`` counts for them), without the report."""
+    tags: dict[str, dict[str, int]] = {}
+    done = 0
+
+    def add(c: dict) -> None:
+        row = tags.setdefault(c.get("usage_tag") or "unspecified", {"input": 0, "output": 0})
+        row["input"] += int(c.get("input_tokens", 0) or 0)
+        row["output"] += int(c.get("output_tokens", 0) or 0)
+
+    unit_open = False
+    for c in stats["llm_calls"]:
+        tag = c.get("usage_tag")
+        if tag == "report_generation":
+            continue
+        if tag == "deep_research_plan":
+            add(c)
+            continue
+        if tag == "orchestrator" and done and not unit_open:
+            if done <= n_units:
+                add(c)
+            continue
+        if done >= n_units:
+            break
+        add(c)
+        unit_open = True
+        if tag == "deep_process_results":
+            done += 1
+            unit_open = False
+    return tags
 
 
 def subquery_order(raw: dict, items: dict[str, Item], per_round: list[int] | None = None) -> list[set[str]]:
@@ -434,7 +471,29 @@ def check(run: dict) -> dict:
                 rounds=len(run["raw"]["rounds"]), prefix_full_ok=same_full)
 
 
-async def write_one(run_dir: Path, run: dict, cut: dict, out_dir: Path) -> dict:
+def apply_replay_stats(fs: dict, run: dict, cut: dict, budget: int, report_in: int, report_out: int) -> int:
+    """Make a replayed run's final_stats describe the replay, not its source run:
+    tokens_by_tag (read by scripts/clean_results.py for Writer in and cost)
+    becomes the research prefix plus the new report, and the research_budget /
+    usage / writer_context records follow. Returns the run's total tokens."""
+    tags = prefix_tags(run["stats"], cut["n_units"])
+    tags["report_generation"] = {"input": int(report_in), "output": int(report_out)}
+    fs["tokens_by_tag"] = tags
+    total = sum(v["input"] + v["output"] for v in tags.values())
+    rb = dict(fs.get("research_budget") or {})
+    rb.update(total_budget=budget, research_spend=cut["research_tokens"], replay="total budget (scripts/budget_replay.py)")
+    fs["research_budget"] = rb
+    usage = dict(fs.get("usage") or {})
+    usage.update(prompt_tokens=sum(v["input"] for v in tags.values()),
+                 completion_tokens=sum(v["output"] for v in tags.values()), total_tokens=total)
+    fs["usage"] = usage
+    wc = dict(fs.get("writer_context") or {})
+    wc.update(context_tokens=cut["context_tokens"], hard_cap_trimmed=bool(cut.get("trimmed")))
+    fs["writer_context"] = wc
+    return total
+
+
+async def write_one(run_dir: Path, run: dict, cut: dict, out_dir: Path, budget: int) -> dict:
     from gpt_researcher import GPTResearcher
     from gpt_researcher.utils.token_tracker import TokenTracker
 
@@ -455,9 +514,9 @@ async def write_one(run_dir: Path, run: dict, cut: dict, out_dir: Path) -> dict:
     shutil.copytree(run_dir, out_dir, ignore=shutil.ignore_patterns("metrics", "judge.log", "exports"))
     traj_path = out_dir / "trajectories" / f"{run['qid']}.json"
     traj = json.loads(traj_path.read_text(encoding="utf-8"))
-    total = cut["research_tokens"] + used_in + used_out
     from adr.eval.importers import _citations
     traj["report"] = {**(traj.get("report") or {}), "article": report, "citations": _citations(report)}
+    total = apply_replay_stats(traj["final_stats"], run, cut, budget, used_in, used_out)
     traj["final_stats"]["budget_replay"] = {k: v for k, v in cut.items() if k != "context"} | dict(
         source_run=str(run_dir), report_input_tokens=used_in, report_output_tokens=used_out, final_tokens=total,
         report_max_output_tokens=researcher.cfg.smart_token_limit, report_writer_s=round(writer_s, 2))
@@ -491,7 +550,8 @@ def main() -> None:
     ap.add_argument("arm_dir", type=Path)
     ap.add_argument("--budgets", type=int, nargs="+", default=[100_000, 150_000])
     ap.add_argument("--queries", help="comma-separated query ids (default: every run in arm_dir)")
-    ap.add_argument("--out", type=Path, help="write: output root prefix; reports go to <out><K>/<arm>/")
+    ap.add_argument("--out", type=Path, help="write: output root prefix; reports go to <out><K>/<arm>/, "
+                    "or to the path with {k} replaced by K when it contains {k} (e.g. runs/x/equal_{k}k)")
     ap.add_argument("--rule", choices=("fit", "fill"), default="fit",
                     help="fit: stop while the untrimmed context fits (default); fill: stop, run past, fill to the budget")
     ap.add_argument("--report-tokens", type=int, default=REPORT_OUTPUT_TOKENS,
@@ -541,11 +601,25 @@ def main() -> None:
             if not cut:
                 print(f"{d.name} B={b}: nothing fits, skipped")
                 continue
-            dest = Path(f"{args.out}{b // 1000}") / args.arm_dir.name / d.name
-            if (dest / "trajectories" / f"{run['qid']}.json").exists():
-                print(f"{d.name} B={b}: done already")
-                continue
-            res = asyncio.run(write_one(d, run, cut, dest))
+            out_root = str(args.out).replace("{k}", str(b // 1000)) if "{k}" in str(args.out) else f"{args.out}{b // 1000}"
+            dest = Path(out_root) / args.arm_dir.name / d.name
+            traj_path = dest / "trajectories" / f"{run['qid']}.json"
+            if traj_path.exists():
+                done = json.loads(traj_path.read_text(encoding="utf-8"))
+                rec = (done.get("final_stats") or {}).get("budget_replay") or {}
+                same = rec.get("n_units") == cut["n_units"] and rec.get("context_tokens") == cut["context_tokens"]
+                if same and done.get("report"):
+                    if "total_budget" not in ((done["final_stats"].get("research_budget")) or {}):
+                        total = apply_replay_stats(done["final_stats"], run, cut, b, rec["report_input_tokens"],
+                                                   rec["report_output_tokens"])
+                        rec["final_tokens"] = total
+                        traj_path.write_text(json.dumps(done, ensure_ascii=False), encoding="utf-8")
+                        print(f"{d.name} B={b}: done already (stats updated, total {total})")
+                    else:
+                        print(f"{d.name} B={b}: done already")
+                    continue
+                print(f"{d.name} B={b}: cut changed since it was written; writing again")
+            res = asyncio.run(write_one(d, run, cut, dest, b))
             print(f"{d.name} B={b // 1000}K: total {res['total']} (research {res['research']}, report "
                   f"{res['report_in']}+{res['report_out']})", flush=True)
 
