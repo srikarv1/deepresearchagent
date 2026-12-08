@@ -31,6 +31,35 @@ points. ``write`` saves each report as a run directory
 ``scripts/budget_table.py`` read like any other run (set ``--out`` so that
 ``<out>_b150`` matches what the judge script expects, e.g. runs/gym_sol_budget
 gives runs/gym_sol_budget_b150 → use BUDGET-style roots below).
+
+The writer context is rebuilt with the limits the source run's writer used
+(``final_stats.writer_context``: its word cap and per-item cut), so runs made
+with an uncapped writer (scripts/clean_run.sh) rebuild exactly too; runs
+without that record use the fork's defaults, as before.
+
+``--rule fill`` (default ``fit``) ends every run at the budget itself, for
+comparing methods at exactly the same total spend (research + writer input +
+report) from research done once with a larger budget:
+
+  1. Stop: research stops where the live stopping rule would stop it (research
+     + the method's untrimmed writer context + report prompt + report still fit).
+  2. Run past: one more sub-query is taken if research + report prompt +
+     report still fit with it, as a run that crossed the budget during that
+     step, and the writer context is then trimmed to what is left; but only if
+     that still leaves the writer at least the context it had before the step
+     (so the writer is never starved by the extra step).
+  3. Fill: if the method's own context is smaller than what is left, the room
+     is filled with the evidence it dropped from the sub-queries run so far,
+     most relevant to the question first (the last item cut to fit), and the
+     filled tokens are recorded (``filled_tokens``), so every result shows how
+     much of the writer context was not the method's own choice.
+  4. Report: ``--report-tokens`` are reserved for the report and its output is
+     capped at what is left. Reserve close to the real report length (about
+     7,500 for the clean study's 3,000-word reports) so totals land just under
+     the budget; the 12,000 default leaves a few thousand tokens unused.
+
+    python scripts/budget_replay.py plan runs/clean_drb_all/equal_200k/dpo \\
+        --budgets 100000 150000 --rule fill --report-tokens 7500
 """
 
 from __future__ import annotations
@@ -47,6 +76,8 @@ from typing import Any
 import numpy as np
 
 REPORT_OUTPUT_TOKENS = 12_000  # the live hard cap's report_max_output_tokens at 150K
+# Word cap for runs whose writer context was uncapped (clean_run.sh) and recorded none.
+UNCAPPED_WORDS = 10_000_000
 LEARNING_RE = re.compile(r"\[Source: ([^\]]*)\]\s*$")
 
 
@@ -78,20 +109,22 @@ def uses_embeddings(policy: str | None) -> bool:
 
 def load(run_dir: Path) -> dict:
     qid = run_dir.name.split("-s")[0]
-    raw = json.loads((run_dir / "gpt_researcher" / f"{qid}.json").read_text())
-    stats = json.loads((run_dir / "trajectories" / f"{qid}.json").read_text())["final_stats"]
+    raw = json.loads((run_dir / "gpt_researcher" / f"{qid}.json").read_text(encoding="utf-8"))
+    stats = json.loads((run_dir / "trajectories" / f"{qid}.json").read_text(encoding="utf-8"))["final_stats"]
     z = np.load(run_dir / "gpt_researcher" / f"{qid}_emb.npz", allow_pickle=False)
     # The live writer context ranks by embeddings only when the method computes
     # them during the run (policy.needs_embeddings); otherwise every item had
     # none and the vectors in the npz were added afterwards.
     live_emb = uses_embeddings((stats.get("orchestration") or {}).get("GR_ORCHESTRATOR"))
-    vec = {str(i): z["vectors"][k].tolist() for k, i in enumerate(z["ids"])} if live_emb and "ids" in z.files else {}
+    all_vec = {str(i): z["vectors"][k].tolist() for k, i in enumerate(z["ids"])} if "ids" in z.files else {}
+    vec = all_vec if live_emb else {}
     items = {
         iid: Item(iid, e["source_url"], e["content"], int(e.get("retrieval_round") or 0),
                   int(e.get("tree_depth") or 0), vec.get(iid), e.get("source_subquery") or "")
         for iid, e in raw["evidence"].items()
     }
-    return dict(qid=qid, raw=raw, stats=stats, items=items,
+    return dict(qid=qid, raw=raw, stats=stats, items=items, all_vec=all_vec,
+                rank_query_emb=z["query"][0].tolist() if "query" in z.files else None,
                 query_emb=z["query"][0].tolist() if live_emb and "query" in z.files else None,
                 subq_emb=[v.tolist() for v in z["subquestions"]] if live_emb and "subquestions" in z.files else [])
 
@@ -164,16 +197,139 @@ def state_after(run: dict, n_units: int) -> tuple[list[Item], list[str], list[st
     return list(retained.values()), learnings, order
 
 
+def writer_limits(stats: dict, default_words: int, default_item_words: int) -> tuple[int, int]:
+    """(word cap, per-item word cut) the source run's writer context was built
+    with: ``final_stats.writer_context`` when the run recorded it (0 = no
+    per-item cut), else the fork's defaults and the run's GR_FINAL_ITEM_MAX_WORDS."""
+    wc = stats.get("writer_context") or {}
+    orch = stats.get("orchestration") or {}
+    item_env = str(orch.get("GR_FINAL_ITEM_MAX_WORDS") or "").strip()
+    item_words = int(item_env) if item_env.lstrip("-").isdigit() else default_item_words
+    if isinstance(wc.get("item_max_words"), int):
+        item_words = wc["item_max_words"]
+    if isinstance(wc.get("word_cap"), int) and wc["word_cap"] > 0:
+        words = wc["word_cap"]
+    elif "writer_max_input_tokens" in wc:  # uncapped writer: no word cap was needed
+        words = UNCAPPED_WORDS
+    else:
+        words = default_words
+    return int(words), int(item_words)
+
+
+def run_limits(run: dict) -> tuple[int, int]:
+    dr = _dr()
+    return writer_limits(run["stats"], dr.MAX_CONTEXT_WORDS, dr.DEFAULT_ITEM_MAX_WORDS)
+
+
 def context_for(run: dict, retained: list[Item], learnings: list[str], max_words: int) -> list[str]:
+    _, item_words = run_limits(run)
     ctx, _ = _dr().build_final_context(learnings, retained, query_embedding=run["query_emb"],
-                                       subquestion_embeddings=run["subq_emb"], max_words=max_words)
+                                       subquestion_embeddings=run["subq_emb"], max_words=max_words,
+                                       item_max_words=item_words)
     return ctx
+
+
+def choose_steps(research: list[int], kept: list[int], budget: int, fixed: int, report: int) -> dict:
+    """The ``--rule fill`` cut from per-step numbers (index k = after k+1 sub-queries):
+    ``research[k]`` research tokens so far, ``kept[k]`` tokens of the method's own
+    untrimmed writer context. Returns the number of sub-queries, whether the last
+    one ran past the stop, and the room left for the writer context (<= 0:
+    nothing fits)."""
+    n = 0
+    for k in range(len(research)):  # 1. the live stopping rule
+        if research[k] + fixed + kept[k] + report > budget:
+            break
+        n = k + 1
+    ran_past = False
+    if n < len(research):  # 2. run past, unless it would shrink the writer context
+        room_next = budget - research[n] - fixed - report
+        before = kept[n - 1] if n else 0
+        if room_next > 0 and room_next >= before:
+            n, ran_past = n + 1, True
+    n = max(n, 1) if research else 0
+    room = budget - research[n - 1] - fixed - report if n else budget - fixed - report
+    return dict(n=n, ran_past=ran_past, room=room)
+
+
+def _cos(a: Any, b: Any) -> float:
+    if a is None or b is None:
+        return 0.0
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    return float(a @ b / (na * nb)) if na and nb else 0.0
+
+
+def dropped_items(run: dict, n_units: int, retained: list[Item], order: list[set[str]]) -> list[Item]:
+    """Evidence found by the first ``n_units`` sub-queries that the method did
+    not keep, most relevant to the question first (retrieval order on ties)."""
+    found = set().union(*order[:n_units]) if n_units else set()
+    kept_ids = {i.item_id for i in retained}
+    pos = {iid: k for k, iid in enumerate(run["raw"]["evidence"])}
+    out = [it for iid, it in run["items"].items() if it.subquery in found and iid not in kept_ids]
+    q = run.get("rank_query_emb")
+    return sorted(out, key=lambda it: (-_cos(q, run.get("all_vec", {}).get(it.item_id)), pos.get(it.item_id, 0)))
+
+
+def plan_cut_fill(run: dict, budget: int, report_tokens: int) -> dict:
+    """``--rule fill``: stop, run past, fill (see the module docstring), so the
+    run ends at the budget whenever the saved research and evidence allow it."""
+    dr = _dr()
+    plan, sq_tokens, _, _ = units(run["stats"])
+    fixed = dr.REPORT_PROMPT_FIXED_TOKENS + 2 * dr._count_tokens(run["raw"]["query"])
+    words_cap, _ = run_limits(run)
+    research = [plan + sum(sq_tokens[:k + 1]) for k in range(len(sq_tokens))]
+    states, kept = [], []
+    for k in range(len(sq_tokens)):
+        retained, learnings, order = state_after(run, k + 1)
+        ctx = context_for(run, retained, learnings, words_cap)
+        states.append((retained, learnings, order, ctx))
+        kept.append(dr._count_tokens(dr._context_text(ctx)))
+    pick = choose_steps(research, kept, budget, fixed, report_tokens)
+    n, room = pick["n"], pick["room"]
+    if not n or room <= 0:
+        return {}
+    retained, learnings, order, ctx = states[n - 1]
+    ctx_tokens, own_tokens = kept[n - 1], kept[n - 1]
+    trimmed, filled, n_filled = False, 0, 0
+    if ctx_tokens > room:  # trim the method's own context, keeping its ranking
+        trimmed, words = True, words_cap
+        while ctx_tokens > room and words > 0:
+            words = int(words * room / ctx_tokens * 0.97)
+            ctx = context_for(run, retained, learnings, words)
+            ctx_tokens = dr._count_tokens(dr._context_text(ctx))
+        own_tokens = ctx_tokens
+    else:  # fill the rest with the best evidence the method dropped
+        ctx = list(ctx)
+        for it in dropped_items(run, n, retained, order):
+            left = room - ctx_tokens
+            if left <= 50:
+                break
+            text = dr.DeepResearchSkill._format_item(it.source_url, it.content)
+            t = dr._count_tokens(text)
+            if t > left:  # cut the last item to what is left
+                body = it.content.split()
+                body = body[:max(0, int(len(body) * left / t * 0.95))]
+                text = dr.DeepResearchSkill._format_item(it.source_url, " ".join(body))
+                t = dr._count_tokens(text)
+                if not body or t > left:
+                    break
+            ctx.append(text)
+            ctx_tokens += t
+            filled += t
+            n_filled += 1
+    return dict(rule="fill", n_units=n, of_units=len(sq_tokens), ran_past=pick["ran_past"],
+                research_tokens=research[n - 1], context=ctx, context_tokens=ctx_tokens,
+                own_context_tokens=own_tokens, filled_tokens=filled, n_filled_items=n_filled,
+                trimmed=trimmed, fixed_tokens=fixed, report_reserve=report_tokens,
+                max_output=budget - research[n - 1] - fixed - ctx_tokens,
+                n_retained=len(retained), n_learnings=len(learnings), steps_match=len(order) == len(sq_tokens))
 
 
 def plan_cut(run: dict, budget: int) -> dict:
     dr = _dr()
     plan, sq_tokens, _, per_round = units(run["stats"])
     fixed = dr.REPORT_PROMPT_FIXED_TOKENS + 2 * dr._count_tokens(run["raw"]["query"])
+    words_cap, _ = run_limits(run)
     # Research continues while the untrimmed writer context still fits (the live
     # rule with report_reserve auto); only when even the first step does not fit
     # is the context trimmed (the live hard cap).
@@ -181,7 +337,7 @@ def plan_cut(run: dict, budget: int) -> dict:
     for n in range(1, len(sq_tokens) + 1):
         research = plan + sum(sq_tokens[:n])
         retained, learnings, order = state_after(run, n)
-        ctx = context_for(run, retained, learnings, dr.MAX_CONTEXT_WORDS)
+        ctx = context_for(run, retained, learnings, words_cap)
         ctx_tokens = dr._count_tokens(dr._context_text(ctx))
         if research + fixed + ctx_tokens + REPORT_OUTPUT_TOKENS > budget:
             break
@@ -192,7 +348,7 @@ def plan_cut(run: dict, budget: int) -> dict:
         room = budget - research - fixed - REPORT_OUTPUT_TOKENS
         if room <= 0:
             return {}
-        words = dr.MAX_CONTEXT_WORDS
+        words = words_cap
         ctx = context_for(run, retained, learnings, words)
         ctx_tokens = dr._count_tokens(dr._context_text(ctx))
         while ctx_tokens > room and words > 0:
@@ -210,7 +366,7 @@ def plan_cut(run: dict, budget: int) -> dict:
 def check(run: dict) -> dict:
     dr = _dr()
     stop = run["stats"].get("token_stop") or {}
-    words = stop.get("report_context_words") if stop.get("report_context_trimmed") else dr.MAX_CONTEXT_WORDS
+    words = stop.get("report_context_words") if stop.get("report_context_trimmed") else run_limits(run)[0]
     retained = [run["items"][i] for i in run["raw"]["evidence"] if run["raw"]["evidence"][i].get("was_retained")]
     learnings = split_learnings(run["raw"].get("final_context") or "")
     rebuilt = dr._context_text(context_for(run, retained, learnings, int(words)))
@@ -244,17 +400,17 @@ async def write_one(run_dir: Path, run: dict, cut: dict, out_dir: Path) -> dict:
         shutil.rmtree(out_dir)
     shutil.copytree(run_dir, out_dir, ignore=shutil.ignore_patterns("metrics", "judge.log", "exports"))
     traj_path = out_dir / "trajectories" / f"{run['qid']}.json"
-    traj = json.loads(traj_path.read_text())
+    traj = json.loads(traj_path.read_text(encoding="utf-8"))
     total = cut["research_tokens"] + used_in + used_out
     from adr.eval.importers import _citations
     traj["report"] = {**(traj.get("report") or {}), "article": report, "citations": _citations(report)}
     traj["final_stats"]["budget_replay"] = {k: v for k, v in cut.items() if k != "context"} | dict(
         source_run=str(run_dir), report_input_tokens=used_in, report_output_tokens=used_out, final_tokens=total,
         report_max_output_tokens=researcher.cfg.smart_token_limit, report_writer_s=round(writer_s, 2))
-    traj_path.write_text(json.dumps(traj, ensure_ascii=False))
+    traj_path.write_text(json.dumps(traj, ensure_ascii=False), encoding="utf-8")
     summary_path = out_dir / "metrics" / "summary.json"  # budget_table reads tokens from here
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    src = json.loads((run_dir / "metrics" / "summary.json").read_text())
+    src = json.loads((run_dir / "metrics" / "summary.json").read_text(encoding="utf-8"))
     summary_path.write_text(json.dumps({k: v for k, v in src.items() if k != "official"} | dict(
         mean_tokens=float(total), total_tokens=total, n_with_report=1), indent=2))
     return dict(query=run["qid"], total=total, research=cut["research_tokens"], report_in=used_in, report_out=used_out)
@@ -282,7 +438,12 @@ def main() -> None:
     ap.add_argument("--budgets", type=int, nargs="+", default=[100_000, 150_000])
     ap.add_argument("--queries", help="comma-separated query ids (default: every run in arm_dir)")
     ap.add_argument("--out", type=Path, help="write: output root prefix; reports go to <out><K>/<arm>/")
+    ap.add_argument("--rule", choices=("fit", "fill"), default="fit",
+                    help="fit: stop while the untrimmed context fits (default); fill: stop, run past, fill to the budget")
+    ap.add_argument("--report-tokens", type=int, default=REPORT_OUTPUT_TOKENS,
+                    help=f"tokens reserved for the report under --rule fill (default {REPORT_OUTPUT_TOKENS})")
     args = ap.parse_args()
+    cut_for = (lambda run, b: plan_cut_fill(run, b, args.report_tokens)) if args.rule == "fill" else plan_cut
     runs = sorted(d for d in args.arm_dir.glob("*-s*") if (d / "gpt_researcher").is_dir())
     if args.queries:
         wanted = set(args.queries.split(","))
@@ -303,10 +464,18 @@ def main() -> None:
         for d in runs:
             run = load(d)
             for b in args.budgets:
-                c = plan_cut(run, b)
+                c = cut_for(run, b)
+                if not c:
+                    print(f"{d.name} B={b // 1000}K: nothing fits")
+                    continue
+                extra = ""
+                if c.get("rule") == "fill":
+                    extra = (f"{', ran past' if c['ran_past'] else ''}, own context {c['own_context_tokens']}, "
+                             f"filled {c['filled_tokens']} ({c['n_filled_items']} dropped items), "
+                             f"total with full report {c['research_tokens'] + c['fixed_tokens'] + c['context_tokens'] + c['report_reserve']}")
                 print(f"{d.name} B={b // 1000}K: {c.get('n_units')}/{c.get('of_units')} sub-queries, research "
                       f"{c.get('research_tokens')}, context {c.get('context_tokens')}{' (trimmed)' if c.get('trimmed') else ''}, "
-                      f"report max {c.get('max_output')}, retained {c.get('n_retained')}")
+                      f"report max {c.get('max_output')}, retained {c.get('n_retained')}{extra}")
         return
     if not args.out:
         sys.exit("write needs --out")
@@ -314,7 +483,7 @@ def main() -> None:
     for b in args.budgets:
         for d in runs:
             run = load(d)
-            cut = plan_cut(run, b)
+            cut = cut_for(run, b)
             if not cut:
                 print(f"{d.name} B={b}: nothing fits, skipped")
                 continue

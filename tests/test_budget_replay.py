@@ -35,3 +35,65 @@ def test_search_queries_are_split_evenly_over_a_rounds_steps_in_order():
 def test_learnings_are_the_lines_before_the_first_item():
     ctx = "fact one [Source: https://a]\nfact two\nSource: https://a\nContent: page\n"
     assert br.split_learnings(ctx) == ["fact one [Source: https://a]", "fact two"]
+
+
+# ── --rule fill: stop, run past, fill ────────────────────────────────────
+
+
+def test_writer_limits_use_the_runs_own_writer_record():
+    # clean run that had to cap its writer context
+    assert br.writer_limits({"writer_context": {"word_cap": 130000, "writer_max_input_tokens": 250000},
+                             "orchestration": {"GR_FINAL_ITEM_MAX_WORDS": "0"}}, 25000, 1500) == (130000, 0)
+    # clean run whose writer context needed no cap
+    assert br.writer_limits({"writer_context": {"word_cap": None, "writer_max_input_tokens": 250000},
+                             "orchestration": {"GR_FINAL_ITEM_MAX_WORDS": "0"}}, 25000, 1500) == (br.UNCAPPED_WORDS, 0)
+    # older run without the record: the fork's defaults
+    assert br.writer_limits({"orchestration": {"GR_FINAL_ITEM_MAX_WORDS": "1500"}}, 25000, 1500) == (25000, 1500)
+    assert br.writer_limits({}, 25000, 1500) == (25000, 1500)
+
+
+def test_choose_steps_stops_where_the_live_rule_stops_then_runs_past():
+    # research so far after each step, and the method's own writer context then
+    research = [20, 40, 60, 80]
+    kept = [10, 30, 50, 70]
+    # live rule: step 1 (20+0+10+5=35 <= 60) and step 2 (40+30+5=75 > 60) -> stop after 1
+    # run past: step 2 leaves 60-40-5 = 15 >= kept before (10) -> take it
+    pick = br.choose_steps(research, kept, budget=60, fixed=0, report=5)
+    assert pick == {"n": 2, "ran_past": True, "room": 15}
+
+
+def test_choose_steps_does_not_run_past_when_it_would_starve_the_writer():
+    # DPO-like: small context; the next step leaves less room than the writer had
+    research = [50, 67, 88]
+    kept = [20, 25, 12]
+    pick = br.choose_steps(research, kept, budget=100, fixed=0, report=8)
+    # live rule: step 1 (78) ok, step 2 (100) ok, step 3 (108) no -> 2;
+    # run past to 3 would leave 4 < 25 -> stay at 2, with 25 of room to fill
+    assert pick == {"n": 2, "ran_past": False, "room": 25}
+
+
+def test_choose_steps_does_not_run_past_when_research_alone_overflows():
+    research = [50, 100, 160]
+    kept = [5, 5, 5]
+    pick = br.choose_steps(research, kept, budget=150, fixed=0, report=10)
+    assert pick == {"n": 2, "ran_past": False, "room": 40}
+
+
+def test_choose_steps_always_takes_the_first_step():
+    pick = br.choose_steps([80, 120], [100, 100], budget=100, fixed=0, report=10)
+    assert pick["n"] == 1 and pick["room"] == 10
+
+
+def test_dropped_items_are_ranked_by_relevance_to_the_question():
+    items = {
+        "a": br.Item("a", "u", "t", 1, 1, None, "q1"),
+        "b": br.Item("b", "u", "t", 1, 1, None, "q1"),
+        "c": br.Item("c", "u", "t", 1, 1, None, "q1"),
+        "d": br.Item("d", "u", "t", 1, 1, None, "q2"),  # from a step not run yet
+    }
+    run = {"items": items, "raw": {"evidence": {k: {} for k in "abcd"}},
+           "rank_query_emb": [1.0, 0.0],
+           "all_vec": {"a": [0.0, 1.0], "b": [1.0, 0.0], "c": [0.7, 0.7], "d": [1.0, 0.0]}}
+    kept = [items["c"]]
+    out = br.dropped_items(run, 1, kept, [{"q1"}, {"q2"}])
+    assert [it.item_id for it in out] == ["b", "a"]  # c is kept; d was never found
