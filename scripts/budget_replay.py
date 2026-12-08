@@ -340,26 +340,35 @@ def plan_cut_fill(run: dict, budget: int, report_tokens: int) -> dict:
     if ctx_tokens > room:  # trim the method's own context, keeping its ranking
         trimmed = True
         ctx, ctx_tokens = trim_to_fit(run, retained, learnings, room, len(dr._context_text(ctx).split()))
-        own_tokens = ctx_tokens
-    else:  # fill the rest with the best evidence the method dropped
-        ctx = list(ctx)
-        for it in dropped_items(run, n, retained, order):
-            left = room - ctx_tokens
-            if left <= 50:
-                break
-            text = dr.DeepResearchSkill._format_item(it.source_url, it.content)
+    ctx = list(ctx)
+    # Top up what is left: first the method's own kept items the trim left out
+    # (whole pages are dropped by the word cap, so a large one leaves a gap),
+    # then the evidence it dropped; the last item is cut to fit.
+    in_ctx = set(ctx)
+    q, vec = run.get("rank_query_emb"), run.get("all_vec", {})
+    own_left = sorted((it for it in retained
+                       if dr.DeepResearchSkill._format_item(it.source_url, it.content) not in in_ctx),
+                      key=lambda it: -_cos(q, vec.get(it.item_id)))
+    candidates = [(it, True) for it in own_left] + [(it, False) for it in dropped_items(run, n, retained, order)]
+    for it, own in candidates:
+        left = room - ctx_tokens
+        if left <= 50:
+            break
+        text = dr.DeepResearchSkill._format_item(it.source_url, it.content)
+        t = dr._count_tokens(text)
+        if t > left:  # cut the item to what is left
+            body = it.content.split()
+            body = body[:max(0, int(len(body) * left / t * 0.95))]
+            text = dr.DeepResearchSkill._format_item(it.source_url, " ".join(body))
             t = dr._count_tokens(text)
-            if t > left:  # cut the last item to what is left
-                body = it.content.split()
-                body = body[:max(0, int(len(body) * left / t * 0.95))]
-                text = dr.DeepResearchSkill._format_item(it.source_url, " ".join(body))
-                t = dr._count_tokens(text)
-                if not body or t > left:
-                    break
-            ctx.append(text)
-            ctx_tokens += t
+            if not body or t > left:
+                continue
+        ctx.append(text)
+        ctx_tokens += t
+        if not own:
             filled += t
             n_filled += 1
+    own_tokens = ctx_tokens - filled
     return dict(rule="fill", n_units=n, of_units=len(sq_tokens), ran_past=pick["ran_past"],
                 research_tokens=research[n - 1], context=ctx, context_tokens=ctx_tokens,
                 own_context_tokens=own_tokens, filled_tokens=filled, n_filled_items=n_filled,
