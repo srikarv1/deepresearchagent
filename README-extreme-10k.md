@@ -11,7 +11,7 @@ Use an isolated Python 3.13 environment with ADR and the pinned experimental
 GPT Researcher checkout installed. Keep credentials in a private, ignored
 `.env` file. The companion GPT Researcher branch is
 `codex/extreme-budget` on the WilliamOdinson fork. The handoff pin is
-`9efbcd98956b07126c1b2e9591c30800debea2cf`. Record the actual commit with each run.
+`a3284e9a3f4dc8f944926e76ac107048066ac7e1`. Record the actual commit with each run.
 
 ## Validation pilots
 
@@ -44,7 +44,10 @@ In attempt telemetry, `outcome` describes the response while `usage_status`
 describes accounting. Confirmed empty responses contribute to estimated cost.
 
 The 10K diagnostics showed high reservation-to-input ratios and expensive
-planning retries. This release retains the conservative byte-based admission
-rule, reasoning settings, and completion floors. A common planning evidence
-or output allowance and a limit on consecutive capped empty responses are
-protocol changes that require approval before implementation.
+planning retries. Strict planning now deterministically fits evidence to
+target 600 completion tokens on the first attempt. After an empty response,
+one additional attempt is eligible only if removing more evidence permits
+a higher completion allowance within the remaining budget. Planning can
+continue with the original query if no usable follow-up plan is produced.
+The byte-based reservation rule, reasoning settings and completion floors
+continue to apply identically across both benchmarks and all arms.
