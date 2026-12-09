@@ -100,6 +100,8 @@ _ORCH_ENV_MAP = {
     "compression.llmlingua_model": "GR_LLMLINGUA_MODEL",
     "greedy.min_gain": "GR_GREEDY_MIN_GAIN",
     "greedy.lambda": "GR_GREEDY_LAMBDA",
+    "prompted_scores.keep_threshold": "GR_PROMPTED_KEEP_THRESHOLD",
+    "prompted_scores.stop_threshold": "GR_PROMPTED_STOP_THRESHOLD",
     "heuristic_stop.gain_threshold": "GR_STOP_GAIN_THRESHOLD",
     "heuristic_stop.min_rounds": "GR_STOP_MIN_ROUNDS",
     "heuristic_stop.patience": "GR_STOP_PATIENCE",
@@ -199,6 +201,16 @@ class GPTResearcherAgent:
             for env_name in sorted(_ORCH_ENV_MAP.values())
             if os.environ.get(env_name, "").strip()
         }
+        if (
+            os.environ.get("GR_STRICT_RESEARCH_BUDGET") == "1"
+            and os.environ.get("GR_RESEARCH_BUDGET") == "10000"
+            and self._orchestration_effective.get("GR_ORCHESTRATOR") == "prompted_scores"
+            and (
+                self._orchestration_effective.get("GR_PROMPTED_KEEP_THRESHOLD") != "6"
+                or self._orchestration_effective.get("GR_PROMPTED_STOP_THRESHOLD") != "3"
+            )
+        ):
+            raise ValueError("Strict 10K prompted_scores requires effective keep=6 and stop=3")
         traj_dir = self.config.get("trajectory_dir")
         if traj_dir:
             os.environ["TRAJECTORY_OUTPUT_DIR"] = str(Path(traj_dir).expanduser().resolve())

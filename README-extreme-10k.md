@@ -16,7 +16,7 @@ Use an isolated Python 3.13 environment with ADR and the pinned experimental
 GPT Researcher checkout installed. Keep credentials in a private, ignored
 `.env` file. The companion GPT Researcher branch is
 `codex/extreme-budget` on the WilliamOdinson fork. The handoff pin is
-`a3284e9a3f4dc8f944926e76ac107048066ac7e1`. Record the actual commit with each run.
+`5de45da24049fbd69b880d8d14c10d8484b01161`. Record the actual commit with each run.
 
 ## Teammate setup
 
@@ -30,7 +30,7 @@ git clone --branch "codex/extreme-$bench" \
 cd "deepresearchagent-extreme-$bench"
 git clone --branch codex/extreme-budget \
   https://github.com/WilliamOdinson/gpt-researcher.git third_party/gpt-researcher
-git -C third_party/gpt-researcher switch --detach a3284e9a3f4dc8f944926e76ac107048066ac7e1
+git -C third_party/gpt-researcher switch --detach 5de45da24049fbd69b880d8d14c10d8484b01161
 python3.13 -m venv .venv
 .venv/bin/python -m pip install -e '.[dev]' -e third_party/gpt-researcher
 ```
@@ -44,7 +44,7 @@ environment used Python 3.13.5, `openai==3.60.0`,
 
 ## Offline and live validation
 
-The focused offline suite passed **43 tests with zero attempted network
+The focused offline suite passed **45 tests with zero attempted network
 calls** in the validation run with sockets and DNS blocked. To select the
 same tests:
 
@@ -67,7 +67,16 @@ attempt and root generation produced four queries. Agent selection then
 returned empty at its 263-token allowance. No branch completed, the
 policy checkpoint was not reached, and the run saved a no-source
 fallback without calling the writer. Agent selection is the remaining
-observed bottleneck for DRB in this diagnostic.
+observed bottleneck in that diagnostic.
+
+The latest DRB no-pruning pilot (61) spent **8,894/10,000** weighted
+units, with zero overshoot and zero uncertain spend. It reached one
+checkpoint, completed one branch at depth 1, retained all 15 trajectory
+evidence items, and generated a 2,804-word sourced report. Agent selection
+succeeded on its first attempt, so the Default Agent fallback was **not
+invoked**. The offline suite exercises both the strict fallback after an
+empty selection response and legacy retry behavior. The latest pilot
+artifacts are kept locally under `runs/extreme_drb_pilot_10k_v3`.
 
 ## Validation pilots
 
@@ -86,12 +95,15 @@ workload is scheduled by these commands.
 ## Primary grid
 
 `BENCH=<bench> WRITER_MAX_INPUT_TOKENS=250000 bash scripts/extreme_budget_run.sh`
-targets `runs/extreme_<bench>_v1`. The `prompted_scores` arm requires
-the benchmark's authentic archived `thresholds.env`, containing exactly
-`GR_PROMPTED_KEEP_THRESHOLD` and `GR_PROMPTED_STOP_THRESHOLD`.
-The policy defaults (6 and 3) are not evidence of historical tuned values.
-Do not start the full grid until the pair is recovered for each benchmark
-or a replacement protocol is approved. BC/DPO require the existing
+targets `runs/extreme_<bench>_v1`. The new 10K study uses the documented
+`prompted_scores` policy defaults in both benchmarks:
+`GR_PROMPTED_KEEP_THRESHOLD=6` and `GR_PROMPTED_STOP_THRESHOLD=3`.
+The historical protocol fitted thresholds on separate development queries.
+Neither the fitted values nor the source calibration trajectories survived.
+The 10K launcher pins and validates these defaults and requires no
+`thresholds.env` or calibration run. The pair is recorded in the arm's
+`rollouts_config.json` and each trajectory's `final_stats.orchestration`.
+BC/DPO require the existing
 `pilot-bc-teacher` and `pilot-dpo-teacher` serving endpoint.
 
 Record valid no-source fallbacks and whether a policy checkpoint was reached.
@@ -107,3 +119,106 @@ a higher completion allowance within the remaining budget. Planning can
 continue with the original query if no usable follow-up plan is produced.
 The byte-based reservation rule, reasoning settings and completion floors
 continue to apply identically across both benchmarks and all arms.
+
+## Serve the existing adapters on a Colab A100
+
+Open `notebooks/pilot_teacher_bc_dpo_gym.ipynb` on an A100 GPU runtime.
+Use only the serving and tunnel steps below. The notebook's historical
+serving cell installs `vllm` without a version pin. Record the installed
+version and the checkpoint paths for the matched runs. Confirm that the
+checkpoint directories are the intended existing adapters before serving.
+
+Run `%pip install -q vllm` in a Colab cell, then run:
+
+```python
+from getpass import getpass
+from pathlib import Path
+from google.colab import drive
+import json, os, subprocess, time
+import requests
+
+drive.mount("/content/drive")
+base = "Qwen/Qwen2.5-7B-Instruct"
+root = Path("/content/drive/MyDrive/pilot_bc/adapters")
+bc = root / "qwen25-7b-pilot-bc-gym-teacher"
+dpo = root / "qwen25-7b-pilot-dpo-gym-teacher-v2"
+if (dpo / "policy" / "adapter_config.json").is_file():
+    dpo = dpo / "policy"
+for path in (bc, dpo):
+    config = json.loads((path / "adapter_config.json").read_text())
+    assert config["base_model_name_or_path"] == base and config["r"] <= 16
+    assert (path / "adapter_model.safetensors").is_file()
+key = getpass("Enter a dedicated temporary serving token: ")
+assert key.strip()
+env = dict(os.environ, VLLM_API_KEY=key)
+adapters = [
+    json.dumps({"name": name, "path": str(path), "base_model_name": base})
+    for name, path in (("pilot-bc-teacher", bc), ("pilot-dpo-teacher", dpo))
+]
+with open("/content/vllm.log", "w") as log:
+    server = subprocess.Popen(
+        ["vllm", "serve", base, "--enable-lora", "--lora-modules", *adapters,
+         "--max-loras", "2", "--max-lora-rank", "16", "--max-model-len", "16384",
+         "--dtype", "bfloat16", "--gpu-memory-utilization", "0.90",
+         "--host", "127.0.0.1", "--port", "8000"],
+        stdout=log, stderr=subprocess.STDOUT, env=env,
+    )
+headers = {"Authorization": f"Bearer {key}"}
+for _ in range(120):
+    if server.poll() is not None:
+        raise RuntimeError("Serving failed. Inspect /content/vllm.log privately.")
+    try:
+        r = requests.get("http://127.0.0.1:8000/v1/models", headers=headers, timeout=5)
+        if r.ok and {"pilot-bc-teacher", "pilot-dpo-teacher"} <= {
+            model["id"] for model in r.json()["data"]
+        }:
+            break
+    except requests.RequestException:
+        pass
+    time.sleep(5)
+else:
+    raise RuntimeError("Both adapter aliases must be ready before opening a tunnel.")
+assert requests.get("http://127.0.0.1:8000/v1/models", timeout=5).status_code in (401, 403)
+```
+
+Then run the notebook's Cloudflare tunnel cell for port 8000. Omit its
+suggested unauthenticated checks and `EMPTY` key export. In each laptop
+checkout's private `.env`, set `GR_ORCH_LLM_BASE_URL` to the tunnel URL
+with `/v1` appended and `GR_ORCH_LLM_API_KEY` to the temporary token.
+Verify authenticated `GET /v1/models` from the laptop lists both aliases
+before approving the pilots. Use a fresh token for the session and shut
+down the tunnel when finished. The launcher stores extra environment
+settings in its local rollout configuration, so keep these run directories
+private and redact them before sharing.
+
+## Matched six-method pilots
+
+Run only after approval and endpoint verification. These are generation
+commands, one query and one seed for each of the six methods. The same
+commands resume in place and skip completed report artifacts, including
+no-source fallbacks. Keep the same code, adapter checkpoints and settings
+when resuming. The roots below are separate from earlier diagnostics.
+
+```bash
+base="$HOME/Desktop/capstone"
+(
+  cd "$base/deepresearchagent-extreme-drg" || exit
+  umask 077
+  EXTREME_PRIMARY=1 BENCH=drg QUERIES=170566 BUDGETS=10000 JOBS=1 STOPPERS='' \
+    ARMS='none extractive prompted prompted_scores bc dpo' \
+    CONTEXT_BUDGET=50000 WRITER_MAX_INPUT_TOKENS=250000 \
+    ROOT=runs/extreme_drg_matched_10k_v1 bash scripts/clean_run.sh extreme
+)
+(
+  cd "$base/deepresearchagent-extreme-drb" || exit
+  umask 077
+  EXTREME_PRIMARY=1 BENCH=drb QUERIES=61 BUDGETS=10000 JOBS=1 STOPPERS='' \
+    ARMS='none extractive prompted prompted_scores bc dpo' \
+    CONTEXT_BUDGET=50000 WRITER_MAX_INPUT_TOKENS=250000 \
+    ROOT=runs/extreme_drb_matched_10k_v1 bash scripts/clean_run.sh extreme
+)
+```
+
+Add `DRYRUN=1` to preview each command offline. Both use strict mode, the
+frozen nested commit, and the documented score defaults. The commands
+schedule no tuning or evaluation.
