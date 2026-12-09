@@ -381,6 +381,10 @@ class GPTResearcherAgent:
         # and when it ran out, ignored TERMINATEs, and the research/writer split
         # of tokens and wall time (research latency excludes the report).
         traj.final_stats["research_budget"] = self._research_budget_stats(deep, TokenTracker, gtraj, wall)
+        strict = traj.final_stats["research_budget"].get("strict")
+        traj.final_stats["no_source_fallback"] = bool(getattr(researcher, "no_source_fallback", False))
+        if strict is not None:
+            traj.final_stats["policy_not_reached"] = not strict["first_policy_checkpoint_reached"]
         # What reached the writer: words collected vs used and which cap cut
         # them (all cuts 0 means nothing was truncated), plus the report's
         # length target outcome (first-draft words, whether it was rewritten).

@@ -127,6 +127,8 @@ def run_facts(run: Path, arm: str) -> dict:
         "writer_in": w_in, "writer_out": w_out,
         "research_spend": rb.get("research_spend"), "budget": rb.get("research_budget"),
         "strict_budget": rb.get("strict"),
+        "no_source_fallback": fs.get("no_source_fallback"),
+        "policy_not_reached": fs.get("policy_not_reached"),
         "exhausted": rb.get("exhausted"), "exhausted_at_round": rb.get("exhausted_at_round"),
         "over_budget": rb.get("spend_over_budget"), "terminate_ignored": rb.get("terminate_ignored"),
         "cancelled_subqueries": rb.get("cancelled_subqueries"),
@@ -264,6 +266,8 @@ def table(root: Path, output: Path | None = None) -> int:
             runs = arms[arm]
             scored = {q: e for q, e in runs.items() if e["scores"]}
             row = {"n_runs": len(runs), "n_scored": len(scored)}
+            row["n_no_source_fallback"] = sum(e["facts"]["no_source_fallback"] is True for e in runs.values())
+            row["n_policy_not_reached"] = sum(e["facts"]["policy_not_reached"] is True for e in runs.values())
             row["n_three_passes"] = sum(len(e["scores"]) == 3 for e in runs.values())
             for m in B["metrics"]:
                 vals = [v for v in (per_report(e, m) for e in scored.values()) if v is not None]
