@@ -4,14 +4,16 @@ cd "$(dirname "$0")/.."
 export BENCH=${BENCH:-drg}
 case "$BENCH" in drg|drb) ;; *) exit 2 ;; esac
 export ROOT="runs/extreme_${BENCH}_v1"
-export BUDGETS=${BUDGETS:-"5000 10000 25000"}
-for budget in $BUDGETS; do
-  case "$budget" in 5000|10000|25000) ;; *) exit 2 ;; esac
-done
+if [ "${BUDGETS:-10000}" != 10000 ]; then
+  echo "The finalized experiment uses only 10000 weighted research tokens." >&2
+  exit 2
+fi
+export BUDGETS=10000
 export EXTREME_PRIMARY=1
 if [ "${1:-extreme}" = pilot ]; then
-  export BENCH=drg BUDGETS=10000 ARMS=none QUERIES=170566 JOBS=1
-  export ROOT=runs/extreme_drg_pilot_10k_v1 WRITER_MAX_INPUT_TOKENS=250000
+  export ARMS=none JOBS=1 WRITER_MAX_INPUT_TOKENS=250000
+  case "$BENCH" in drg) export QUERIES=170566 ;; drb) export QUERIES=61 ;; esac
+  export ROOT="runs/extreme_${BENCH}_pilot_10k_v2"
   [ ! -e "$ROOT" ] || { echo "Pilot directory already exists" >&2; exit 2; }
   exec bash scripts/clean_run.sh extreme
 fi

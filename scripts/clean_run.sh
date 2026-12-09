@@ -307,6 +307,7 @@ tune() {
 case $stage in
   extreme)
     [ "${EXTREME_PRIMARY:-0}" = 1 ] || exit 2
+    [ "$BUDGETS" = 10000 ] || { log "Strict experiment requires budget 10000"; exit 2; }
     # Load credentials and historical writer settings without allowing an .env
     # file to redirect this experiment's paths or change the grid.
     load_extreme_env() {
@@ -316,16 +317,29 @@ case $stage in
     }
     historical_writer_limit=${WRITER_MAX_INPUT_TOKENS:-}
     load_extreme_env
-    if [ "$ROOT" = runs/extreme_drg_pilot_10k_v1 ]; then
+    case "$ROOT" in
+    runs/extreme_drg_pilot_10k_v1|runs/extreme_drg_pilot_10k_v2|runs/extreme_drb_pilot_10k_v2)
       WRITER_MAX_INPUT_TOKENS=$historical_writer_limit
       CONTEXT_BUDGET=50000
       : "${OPENAI_API_KEY:?Sol credential is required for the DRG pilot}"
       : "${OPENAI_BASE_URL:?Sol endpoint is required for the DRG pilot}"
-      : "${DEEPRESEARCHGYM_API_KEY:?DRG retrieval credential is required for the pilot}"
-    fi
+      if [ "$BENCH" = drg ]; then
+        : "${DEEPRESEARCHGYM_API_KEY:?DRG retrieval credential is required for the pilot}"
+      elif [ ! -r "${TAVILY_KEYS_CSV:-/nonexistent}" ] && [ -z "${TAVILY_API_KEY:-}" ]; then
+        log "Tavily credentials are required for the DRB pilot"; exit 2
+      fi ;;
+    esac
     if [ "${DRYRUN:-0}" != 1 ] && [[ " $ARMS " == *" prompted_scores "* ]]; then
       if [ ! -f "$ROOT/thresholds.env" ]; then
         log "Archived prompted_scores thresholds are required at $ROOT/thresholds.env"; exit 2
+      fi
+      if ! awk -F= '
+        NF != 2 || $2 !~ /^[0-9]+([.][0-9]+)?$/ || $2 < 0 || $2 > 10 {bad=1}
+        $1 == "GR_PROMPTED_KEEP_THRESHOLD" {keep++}
+        $1 == "GR_PROMPTED_STOP_THRESHOLD" {stop++}
+        END {exit (bad || NR != 2 || keep != 1 || stop != 1)}
+      ' "$ROOT/thresholds.env"; then
+        log "Expected exactly two historical score thresholds in [0,10]"; exit 2
       fi
     fi
     export ADR_GR_DIR="$PWD/third_party/gpt-researcher"
