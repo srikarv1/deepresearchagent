@@ -136,6 +136,10 @@ from pathlib import Path
 from google.colab import drive
 import json, os, subprocess, time
 import requests
+import torch
+
+assert torch.cuda.is_available() and "A100" in torch.cuda.get_device_name(0)
+subprocess.run(["vllm", "--version"], check=True)
 
 drive.mount("/content/drive")
 base = "Qwen/Qwen2.5-7B-Instruct"
@@ -181,13 +185,58 @@ else:
 assert requests.get("http://127.0.0.1:8000/v1/models", timeout=5).status_code in (401, 403)
 ```
 
-Then run the notebook's Cloudflare tunnel cell for port 8000. Omit its
-suggested unauthenticated checks and `EMPTY` key export. In each laptop
-checkout's private `.env`, set `GR_ORCH_LLM_BASE_URL` to the tunnel URL
-with `/v1` appended and `GR_ORCH_LLM_API_KEY` to the temporary token.
-Verify authenticated `GET /v1/models` from the laptop lists both aliases
-before approving the pilots. Use a fresh token for the session and shut
-down the tunnel when finished. The launcher stores extra environment
+Open the tunnel in a separate Colab cell after the authenticated local
+checks above pass:
+
+```python
+import re
+from urllib.request import urlretrieve
+
+binary = Path("/content/cloudflared")
+if not binary.exists():
+    urlretrieve("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", binary)
+    binary.chmod(0o700)
+tunnel_log = Path("/content/cloudflared.log")
+with tunnel_log.open("w") as log:
+    tunnel = subprocess.Popen(
+        [str(binary), "tunnel", "--url", "http://127.0.0.1:8000", "--no-autoupdate"],
+        stdout=log, stderr=subprocess.STDOUT,
+    )
+for _ in range(60):
+    match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", tunnel_log.read_text())
+    if match:
+        print("Set GR_ORCH_LLM_BASE_URL to", match.group(0) + "/v1")
+        break
+    if tunnel.poll() is not None:
+        raise RuntimeError("Tunnel exited. Inspect its log privately.")
+    time.sleep(1)
+else:
+    raise RuntimeError("Tunnel URL not ready.")
+```
+
+In each laptop checkout's private `.env`, set `GR_ORCH_LLM_BASE_URL` to
+the printed URL and `GR_ORCH_LLM_API_KEY` to the temporary token. Verify
+the two aliases from a laptop checkout:
+
+```bash
+.venv/bin/python - <<'PY'
+import json
+from urllib.request import Request, urlopen
+from dotenv import dotenv_values
+
+cfg = dotenv_values(".env")
+request = Request(cfg["GR_ORCH_LLM_BASE_URL"].rstrip("/") + "/models",
+                  headers={"Authorization": "Bearer " + cfg["GR_ORCH_LLM_API_KEY"]})
+with urlopen(request, timeout=30) as response:
+    models = {row["id"] for row in json.load(response)["data"]}
+assert {"pilot-bc-teacher", "pilot-dpo-teacher"} <= models
+print("Both adapter aliases available.")
+PY
+```
+
+Use a fresh token for the session and shut down the tunnel and server
+when finished (`tunnel.terminate(); server.terminate()` in Colab).
+The launcher stores extra environment
 settings in its local rollout configuration, so keep these run directories
 private and redact them before sharing.
 
