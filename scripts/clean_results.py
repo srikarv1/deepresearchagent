@@ -126,6 +126,7 @@ def run_facts(run: Path, arm: str) -> dict:
         "research_in": r_in, "research_out": r_out, "orch_in": o_in, "orch_out": o_out,
         "writer_in": w_in, "writer_out": w_out,
         "research_spend": rb.get("research_spend"), "budget": rb.get("research_budget"),
+        "strict_budget": rb.get("strict"),
         "exhausted": rb.get("exhausted"), "exhausted_at_round": rb.get("exhausted_at_round"),
         "over_budget": rb.get("spend_over_budget"), "terminate_ignored": rb.get("terminate_ignored"),
         "cancelled_subqueries": rb.get("cancelled_subqueries"),
@@ -242,6 +243,20 @@ def table(root: Path, output: Path | None = None) -> int:
     output = output or root
     output.mkdir(parents=True, exist_ok=True)
     data = collect(root)
+    invalid = {}
+    for (mode, budget), arms in data.items():
+        for arm, runs in arms.items():
+            for query, entry in list(runs.items()):
+                strict = entry["facts"].get("strict_budget")
+                if (strict is None and root.name.startswith("extreme_")) or (
+                    strict is not None and strict.get("valid") is not True
+                ):
+                    key = f"{mode}_{budget}k/{arm}"
+                    reason = (strict or {}).get("termination_reason") or (
+                        "missing_strict_telemetry" if strict is None else "invalid_accounting"
+                    )
+                    invalid.setdefault(key, {})[query] = reason
+                    del runs[query]
     results, csv_rows = {}, []
     for (mode, bk), arms in sorted(data.items(), key=lambda kv: (kv[0][0] != "equal", kv[0][1])):
         base = arms.get("none") or (data.get(("equal", bk)) or {}).get("none") or {}
@@ -275,7 +290,12 @@ def table(root: Path, output: Path | None = None) -> int:
                 r.update({m: per_report(e, m) for m in B["metrics"]} if e["scores"] else {})
                 r.update(e["facts"])
                 csv_rows.append(r)
-    (output / "RESULTS.md").write_text(full_markdown(results))
+    invalid_summary = "\n\n## Invalid runs\n\n" + (
+        "\n".join(f"- {key}: {len(rows)} ({', '.join(f'{q}: {r}' for q, r in rows.items())})"
+                  for key, rows in sorted(invalid.items())) or "None recorded."
+    ) + "\n"
+    (output / "RESULTS.md").write_text(full_markdown(results) + invalid_summary)
+    (output / "invalid_runs.json").write_text(json.dumps(invalid, indent=2))
     (output / "results.tex").write_text(latex(results))
     (output / "results.json").write_text(json.dumps(results, indent=1, default=str))
     if csv_rows:

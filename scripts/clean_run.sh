@@ -157,6 +157,9 @@ run_arm() {
     --env "GR_FINAL_ITEM_MAX_WORDS=0"
     # How much evidence a pruning method may keep (no pruning keeps everything).
     --env "GR_CONTEXT_BUDGET_TOKENS=${CONTEXT_BUDGET:-50000}")
+  if [ "${EXTREME_PRIMARY:-0}" = 1 ]; then
+    extra+=(--env GR_STRICT_RESEARCH_BUDGET=1 --env GR_LEARNED_BUDGET_IN_STATE=0)
+  fi
   # Thresholds of the scored prompted orchestrator, from the tune stage.
   if [ "$arm" = prompted_scores ] && [ -f "$ROOT/thresholds.env" ]; then
     while IFS= read -r kv; do [ -n "$kv" ] && extra+=(--env "$kv"); done < "$ROOT/thresholds.env"
@@ -184,8 +187,9 @@ run_arm() {
   # Up to 3 attempts: a query whose log is silent for STALL_S (default 1200 s;
   # seen after network drops, when a call never returns) is killed by the
   # watchdog, and the next attempt redoes only the queries without a report.
-  local attempt
-  for attempt in 1 2 3; do
+  local attempt attempts="1 2 3"
+  if [ "${EXTREME_PRIMARY:-0}" = 1 ]; then attempts=1; fi
+  for attempt in $attempts; do
     .venv/bin/adr rollouts -c "$CONFIG" --out "$out/$arm" --policy "$policy" \
       --n-seeds 1 --seed-base 0 --query-ids "$ids" "${extra[@]}" >>"$out/$arm.log" 2>&1 &
     local p=$!
@@ -226,7 +230,7 @@ PY
     [ $missing -eq 0 ] && { log "done $out/$arm"; return 0; }
     log "WARN $out/$arm: $missing quer(ies) without a report after attempt $attempt"
   done
-  log "ERROR $out/$arm: queries still missing after 3 attempts (see $out/$arm.log)"
+  log "ERROR $out/$arm: queries still missing after attempt $attempt (see $out/$arm.log)"
   return 1
 }
 
@@ -235,7 +239,9 @@ PY
 generate() {  # generate <root> <query ids> <budgets>
   local root=$1 ids=$2 budgets=$3 todo=() pids=() pid failed=0
   for b in $budgets; do for a in $ARMS; do todo+=("$root/equal_$((b/1000))k|$a|$b|1"); done; done
-  for a in $ARMS; do echo " $STOPPERS " | grep -q " $a " && todo+=("$root/stop_$((top_budget/1000))k|$a|$top_budget|0"); done
+  if [ "${EXTREME_PRIMARY:-0}" != 1 ]; then
+    for a in $ARMS; do echo " $STOPPERS " | grep -q " $a " && todo+=("$root/stop_$((top_budget/1000))k|$a|$top_budget|0"); done
+  fi
   for j in "${todo[@]}"; do
     IFS='|' read -r out arm b force <<<"$j"
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 5; done
@@ -291,6 +297,33 @@ tune() {
 }
 
 case $stage in
+  extreme)
+    [ "${EXTREME_PRIMARY:-0}" = 1 ] || exit 2
+    # Load credentials and historical writer settings without allowing an .env
+    # file to redirect this experiment's paths or change the grid.
+    load_extreme_env() {
+      local BENCH=$BENCH ROOT=$ROOT CONFIG=$CONFIG QUERIES=$QUERIES
+      local BUDGETS=$BUDGETS ARMS=$ARMS JOBS=$JOBS EXTREME_PRIMARY=1
+      load_env
+    }
+    historical_writer_limit=${WRITER_MAX_INPUT_TOKENS:-}
+    load_extreme_env
+    if [ "$ROOT" = runs/extreme_drg_pilot_10k_v1 ]; then
+      WRITER_MAX_INPUT_TOKENS=$historical_writer_limit
+    fi
+    if [ "${DRYRUN:-0}" != 1 ] && [[ " $ARMS " == *" prompted_scores "* ]]; then
+      if [ ! -f "$ROOT/thresholds.env" ]; then
+        log "Archived prompted_scores thresholds are required at $ROOT/thresholds.env"; exit 2
+      fi
+    fi
+    export ADR_GR_DIR="$PWD/third_party/gpt-researcher"
+    if [ "${DRYRUN:-0}" != 1 ]; then
+      [ -d .venv ] && [ ! -L .venv ] && [ -x .venv/bin/adr ] || {
+        log "An isolated .venv with adr installed is required"; exit 2;
+      }
+    fi
+    : "${WRITER_MAX_INPUT_TOKENS:?set the historical writer input cap}"
+    generate "$ROOT" "$QUERIES" "$BUDGETS" ;;
   tune)
     preflight; tune ;;
   smoke)
