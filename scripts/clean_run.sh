@@ -63,11 +63,19 @@ JOBS=${JOBS:-6}
 STOPPERS=${STOPPERS-"prompted prompted_scores bc dpo"}   # STOPPERS="" skips the stop-respected mode
 top_budget=$(echo $BUDGETS | tr ' ' '\n' | sort -n | tail -1)
 fork=third_party/gpt-researcher
-mkdir -p "$ROOT/logs"
+if [ "${DRYRUN:-0}" != 1 ]; then mkdir -p "$ROOT/logs"; fi
 
-log() { echo "$(date +%H:%M:%S) $*" | tee -a "$ROOT/logs/clean_run.log"; }
+log() {
+  if [ "${DRYRUN:-0}" = 1 ]; then
+    echo "$(date +%H:%M:%S) $*"
+  else
+    echo "$(date +%H:%M:%S) $*" | tee -a "$ROOT/logs/clean_run.log"
+  fi
+}
 # Keep the machine awake while this script runs (macOS).
-command -v caffeinate >/dev/null && (caffeinate -i -w $$ >/dev/null 2>&1 &)   # subshell: not one of our jobs, so wait / jobs ignore it
+if [ "${DRYRUN:-0}" != 1 ] && command -v caffeinate >/dev/null; then
+  (caffeinate -i -w $$ >/dev/null 2>&1 &)
+fi
 
 load_env() {
   if [ -f .env ]; then set -a; source .env; set +a; fi
@@ -174,7 +182,6 @@ run_arm() {
       extra+=(--env "GR_ORCH_LLM_BASE_URL=" --env "GR_ORCH_LLM_MODEL="
               --env "GR_ORCH_LLM_API_KEY=" --env "GR_ORCH_LLM_PROVIDER=") ;;
   esac
-  mkdir -p "$out/$arm"
   if [ "${DRYRUN:-0}" = 1 ]; then
     local safe_extra=() value
     for value in "${extra[@]}"; do
@@ -184,6 +191,7 @@ run_arm() {
     log "DRYRUN adr rollouts --out $out/$arm --policy $policy --query-ids $ids ${safe_extra[*]}"
     return 0
   fi
+  mkdir -p "$out/$arm"
   # Up to 3 attempts: a query whose log is silent for STALL_S (default 1200 s;
   # seen after network drops, when a call never returns) is killed by the
   # watchdog, and the next attempt redoes only the queries without a report.
@@ -310,6 +318,10 @@ case $stage in
     load_extreme_env
     if [ "$ROOT" = runs/extreme_drg_pilot_10k_v1 ]; then
       WRITER_MAX_INPUT_TOKENS=$historical_writer_limit
+      CONTEXT_BUDGET=50000
+      : "${OPENAI_API_KEY:?Sol credential is required for the DRG pilot}"
+      : "${OPENAI_BASE_URL:?Sol endpoint is required for the DRG pilot}"
+      : "${DEEPRESEARCHGYM_API_KEY:?DRG retrieval credential is required for the pilot}"
     fi
     if [ "${DRYRUN:-0}" != 1 ] && [[ " $ARMS " == *" prompted_scores "* ]]; then
       if [ ! -f "$ROOT/thresholds.env" ]; then
