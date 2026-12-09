@@ -16,7 +16,11 @@
 # Settings (environment):
 #   BENCH          drg (default) | drb
 #   ARMS           default "none extractive prompted prompted_scores bc dpo"
-#   BUDGETS        default "100000 150000" (must be below the source runs' spend)
+#   BUDGETS        default "100000 150000"; 200000 also works from equal_200k (check with plan first:
+#                  where a source run ran out of research, the rest of the budget goes to the writer)
+#   JUDGE_JOBS     parallel judgings, default 3
+#   JINA_READER    public: DRB FACT through the keyless Jina reader (slower), e.g. when JINA_API_KEY
+#                  returns 402 (out of credits)
 #   SOURCE         default runs/clean_<bench>/equal_200k
 #   OUT            output root, default runs/clean_<bench>_total -> <OUT>/equal_100k/<arm>/..., the
 #                  clean study's layout, so scripts/clean_results.py builds the same table from it
@@ -72,10 +76,18 @@ case $stage in
         --report-tokens "$REPORT_TOKENS" --out "$OUT/equal_{k}k" ${q[@]+"${q[@]}"}
     done ;;
   judge)
-    for b in $BUDGETS; do for pass in 1 2 3; do
-      echo "== budget $b, judge pass $pass"
-      JUDGE_PASS=$pass RUN_ROOT="$OUT/equal_$((b / 1000))k" bash scripts/sol_budget_judge.sh "$BENCH" $ARMS
-    done; done ;;
+    roots=(); for b in $BUDGETS; do roots+=("$OUT/equal_$((b / 1000))k"); done
+    if [ "$BENCH" = drb ]; then
+      # As clean_run.sh: one worker copy of the DRB checkout per parallel judging
+      # (created once with --setup), CLEAN_MODEL=gpt-5-mini, passes 1-3.
+      [ -d "${DRB_WORKERS_DIR:-../drb_workers}/w1" ] || "$py" scripts/judge_drb_parallel.py --setup -n "${JUDGE_JOBS:-3}"
+      "$py" scripts/judge_drb_parallel.py -n "${JUDGE_JOBS:-3}" "${roots[@]}"
+    else
+      for pass in 1 2 3; do for d in "${roots[@]}"; do
+        echo "== $d, judge pass $pass"
+        JUDGE_PASS=$pass RUN_ROOT="$d" JOBS=${JUDGE_JOBS:-3} bash scripts/sol_budget_judge.sh drg $ARMS
+      done; done
+    fi ;;
   table)
     "$py" scripts/clean_results.py table "$OUT" --bench "$BENCH" ;;
   *) echo "stage must be check, plan, write, judge or table" >&2; exit 1 ;;

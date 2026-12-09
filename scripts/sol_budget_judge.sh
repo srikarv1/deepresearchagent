@@ -71,7 +71,7 @@ for arm in arms:
             done = bool(block.get("official")) and bool((block.get("race") or {}).get("scores")) \
                 and bool((block.get("fact") or {}).get("scores"))
         if not done:
-            print(d)
+            print(d.as_posix())  # forward slashes: the shell below strips backslashes
 PY
 )
 n=$(echo "$todo" | grep -c . || true)

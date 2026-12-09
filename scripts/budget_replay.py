@@ -509,6 +509,10 @@ async def write_one(run_dir: Path, run: dict, cut: dict, out_dir: Path, budget: 
     writer_s = time.perf_counter() - t0
     used_in = TokenTracker.total_input_tokens - before[0]
     used_out = TokenTracker.total_output_tokens - before[1]
+    if not report or not used_out:
+        # The writer call failed (no tokens recorded): save nothing, so a rerun retries it.
+        raise RuntimeError(f"writer returned no tracked output ({used_in}+{used_out} tokens, "
+                           f"{len(str(report or '').split())} words)")
     if out_dir.exists():
         shutil.rmtree(out_dir)
     shutil.copytree(run_dir, out_dir, ignore=shutil.ignore_patterns("metrics", "judge.log", "exports"))
@@ -619,7 +623,11 @@ def main() -> None:
                         print(f"{d.name} B={b}: done already")
                     continue
                 print(f"{d.name} B={b}: cut changed since it was written; writing again")
-            res = asyncio.run(write_one(d, run, cut, dest, b))
+            try:
+                res = asyncio.run(write_one(d, run, cut, dest, b))
+            except Exception as exc:  # one failed writer call must not stop the rest
+                print(f"{d.name} B={b // 1000}K: FAILED ({type(exc).__name__}: {exc}); rerun to retry", flush=True)
+                continue
             print(f"{d.name} B={b // 1000}K: total {res['total']} (research {res['research']}, report "
                   f"{res['report_in']}+{res['report_out']})", flush=True)
 
