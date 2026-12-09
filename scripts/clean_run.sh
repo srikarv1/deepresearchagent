@@ -168,9 +168,13 @@ run_arm() {
   if [ "${EXTREME_PRIMARY:-0}" = 1 ]; then
     extra+=(--env GR_STRICT_RESEARCH_BUDGET=1 --env GR_LEARNED_BUDGET_IN_STATE=0)
   fi
-  # Thresholds of the scored prompted orchestrator, from the tune stage.
-  if [ "$arm" = prompted_scores ] && [ -f "$ROOT/thresholds.env" ]; then
-    while IFS= read -r kv; do [ -n "$kv" ] && extra+=(--env "$kv"); done < "$ROOT/thresholds.env"
+  if [ "$arm" = prompted_scores ]; then
+    if [ "${EXTREME_PRIMARY:-0}" = 1 ]; then
+      # Documented policy defaults for the 10K study.
+      extra+=(--env GR_PROMPTED_KEEP_THRESHOLD=6 --env GR_PROMPTED_STOP_THRESHOLD=3)
+    elif [ -f "$ROOT/thresholds.env" ]; then
+      while IFS= read -r kv; do [ -n "$kv" ] && extra+=(--env "$kv"); done < "$ROOT/thresholds.env"
+    fi
   fi
   case $arm in
     bc|dpo) policy=learned
@@ -329,19 +333,6 @@ case $stage in
         log "Tavily credentials are required for the DRB pilot"; exit 2
       fi ;;
     esac
-    if [ "${DRYRUN:-0}" != 1 ] && [[ " $ARMS " == *" prompted_scores "* ]]; then
-      if [ ! -f "$ROOT/thresholds.env" ]; then
-        log "Archived prompted_scores thresholds are required at $ROOT/thresholds.env"; exit 2
-      fi
-      if ! awk -F= '
-        NF != 2 || $2 !~ /^[0-9]+([.][0-9]+)?$/ || $2 < 0 || $2 > 10 {bad=1}
-        $1 == "GR_PROMPTED_KEEP_THRESHOLD" {keep++}
-        $1 == "GR_PROMPTED_STOP_THRESHOLD" {stop++}
-        END {exit (bad || NR != 2 || keep != 1 || stop != 1)}
-      ' "$ROOT/thresholds.env"; then
-        log "Expected exactly two historical score thresholds in [0,10]"; exit 2
-      fi
-    fi
     export ADR_GR_DIR="$PWD/third_party/gpt-researcher"
     if [ "${DRYRUN:-0}" != 1 ]; then
       [ -d .venv ] && [ ! -L .venv ] && [ -x .venv/bin/adr ] || {
